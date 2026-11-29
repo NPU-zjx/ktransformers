@@ -1,0 +1,164 @@
+"""KTRL-owned bounded model-only writer; full training checkpoints use the original path."""
+import json
+import math
+import os
+from pathlib import Path
+import struct
+import time
+import uuid
+
+import torch
+import torch.distributed as dist
+
+DTYPES = {torch.float32:'F32', torch.float16:'F16', torch.bfloat16:'BF16',
+          torch.int64:'I64', torch.int32:'I32', torch.int16:'I16', torch.int8:'I8',
+          torch.uint8:'U8', torch.bool:'BOOL', torch.float64:'F64'}
+
+
+def _root_error(error):
+    row = [error]
+    dist.broadcast_object_list(row, src=0)
+    if row[0] is not None:
+        raise RuntimeError('Bounded model save failed: '+row[0])
+
+
+def _write_all(fd, data, offset):
+    view = memoryview(data).cast('B')
+    while view:
+        written = os.pwrite(fd, view, offset)
+        if written <= 0:
+            raise OSError('No progress writing model shard')
+        offset += written
+        view = view[written:]
+
+
+def save_bounded_model(model, output, *, rank_chunk_bytes=16*2**20, reclaim=True, wire_bf16=False):
+    """Save FSDP2 Shard(0)/Replicate tensors without constructing a full state copy.
+
+    Dtype and every nonexpert value are preserved by default. wire_bf16 creates
+    the verified Rollout BF16 compute copy without altering Actor FP32 masters.
+    It is used only for ephemeral publication, never full-state persistence.
+    The complete tensor's file
+    offsets are known from metadata; small rank chunks are gathered only to rank0.
+    """
+    if type(rank_chunk_bytes) is not int or not 0 < rank_chunk_bytes <= 16*2**20:
+        raise ValueError('Rank model-save chunk must be positive and at most 16 MiB')
+    output = Path(output)
+    rank, world = dist.get_rank(), dist.get_world_size()
+    started = time.monotonic()
+    values = model.state_dict(keep_vars=True)
+    parameter_names = set(dict(model.named_parameters()))
+    tensors = {name:value for name,value in values.items() if '.experts.' not in name}
+    metadata, descriptions, offset = {}, [], 0
+    for name in sorted(tensors):
+        value = tensors[name]
+        if not isinstance(value,torch.Tensor) or value.dtype not in DTYPES:
+            raise ValueError('Unsupported model state entry: '+name)
+        shape, mode = list(value.shape), 'replicate'
+        local = value.to_local() if hasattr(value,'to_local') else value
+        if hasattr(value,'placements'):
+            placements = value.placements
+            if len(placements)!=1 or type(placements[0]).__name__ not in ('Shard','Replicate'):
+                raise ValueError('Unsupported model save DTensor layout: '+name)
+            if type(placements[0]).__name__ == 'Shard':
+                if placements[0].dim != 0:
+                    raise ValueError('Bounded model save requires Shard(0): '+name)
+                mode = 'shard0'
+            if value.device_mesh.mesh.flatten().tolist() != list(range(world)):
+                raise ValueError('Bounded save requires the complete ordered actor mesh')
+        if not local.is_contiguous():
+            raise ValueError('Noncontiguous state cannot be copied within the bounded budget: '+name)
+        wire_dtype = (torch.bfloat16 if wire_bf16 and name in parameter_names and value.is_floating_point()
+                      else value.dtype)
+        wire_itemsize = torch.empty((),dtype=wire_dtype).element_size()
+        size = math.prod(shape)*wire_itemsize
+        metadata[name] = dict(dtype=DTYPES[wire_dtype],shape=shape,data_offsets=[offset,offset+size])
+        descriptions.append(dict(name=name,shape=shape,dtype=str(value.dtype),wire_dtype=DTYPES[wire_dtype],mode=mode))
+        offset += size
+    descriptions_all = [None]*world
+    dist.all_gather_object(descriptions_all,descriptions)
+    if any(item!=descriptions for item in descriptions_all):
+        raise ValueError('Model save schemas differ between ranks')
+    metadata['__metadata__'] = dict(format='pt')
+    encoded = json.dumps(metadata,separators=(',',':')).encode()
+    encoded += b' '*((-len(encoded))%8)
+    data_start = 8+len(encoded)
+    fd, error, temporary = None, None, None
+    if rank==0:
+        try:
+            output.mkdir(parents=True,exist_ok=True)
+            temporary=output/('model-'+uuid.uuid4().hex+'.safetensors.tmp')
+            fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+            _write_all(fd,struct.pack('<Q',len(encoded))+encoded,0)
+            os.ftruncate(fd,data_start+offset)
+        except BaseException as exc:error=repr(exc)
+    _root_error(error)
+    written_bytes, operations = 0, 0
+    try:
+        for description in descriptions:
+            name, mode, shape = description['name'],description['mode'],description['shape']
+            value=tensors[name]
+            local=(value.to_local() if hasattr(value,'to_local') else value).detach().view(-1)
+            wire_dtype=next(dtype for dtype,label in DTYPES.items() if label==description['wire_dtype'])
+            itemsize=torch.empty((),dtype=wire_dtype).element_size()
+            full_elements=math.prod(shape)
+            if full_elements==0:
+                continue
+            row_elements=math.prod(shape[1:]) if shape else 1
+            per_rank=math.ceil(shape[0]/world)*row_elements if mode=='shard0' else full_elements
+            capacity=min(rank_chunk_bytes//itemsize,per_rank)
+            rounds=math.ceil(per_rank/capacity)
+            for chunk in range(rounds):
+                begin=chunk*capacity
+                if mode=='shard0':
+                    send=torch.zeros(capacity,dtype=wire_dtype,device=local.device)
+                    valid=max(0,min(capacity,local.numel()-begin))
+                    if valid:send[:valid].copy_(local[begin:begin+valid])
+                    gathered=[torch.empty_like(send) for _ in range(world)] if rank==0 else None
+                    dist.gather(send,gather_list=gathered,dst=0)
+                else:
+                    gathered=[local[begin:begin+capacity]] if rank==0 else None
+                error=None
+                if rank==0:
+                    try:
+                        for source_rank,buffer in enumerate(gathered):
+                            logical=source_rank*per_rank+begin if mode=='shard0' else begin
+                            count=max(0,min(capacity,per_rank-begin,full_elements-logical))
+                            if not count:continue
+                            part=buffer[:count]
+                            if part.device.type=='cuda' or part.dtype!=wire_dtype:
+                                cpu=torch.empty(count,dtype=wire_dtype,device='cpu',pin_memory=part.device.type=='cuda')
+                                cpu.copy_(part,non_blocking=False)
+                            else:cpu=part
+                            file_offset=data_start+metadata[name]['data_offsets'][0]+logical*itemsize
+                            _write_all(fd,cpu.view(torch.uint8).numpy(),file_offset)
+                            # Only this run's newly created fd/range; no historical cache eviction.
+                            os.fdatasync(fd)
+                            if reclaim:
+                                os.posix_fadvise(fd,file_offset,count*itemsize,os.POSIX_FADV_DONTNEED)
+                            written_bytes+=count*itemsize
+                            operations+=1
+                            del cpu,part
+                    except BaseException as exc:error=repr(exc)
+                _root_error(error)
+                del gathered
+                if mode=='shard0':del send
+        error=None
+        if rank==0:
+            try:
+                os.fsync(fd)
+                os.close(fd);fd=None
+                if (output/'model.safetensors').exists():
+                    raise ValueError('Refuse to replace an existing published model')
+                os.replace(temporary,output/'model.safetensors')
+                directory=os.open(output,os.O_RDONLY|os.O_DIRECTORY)
+                try:os.fsync(directory)
+                finally:os.close(directory)
+            except BaseException as exc:error=repr(exc)
+        _root_error(error)
+    finally:
+        if fd is not None:os.close(fd)
+    return dict(bytes=written_bytes,write_operations=operations,seconds=time.monotonic()-started,
+                rank_chunk_bytes=rank_chunk_bytes,reclaim_new_ranges=reclaim,
+                wire_bf16_parameters=wire_bf16,
+                scope='model-only nonexpert tensors; no optimizer/scheduler persistence')

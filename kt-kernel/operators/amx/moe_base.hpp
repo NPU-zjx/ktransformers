@@ -209,6 +209,11 @@ class AMX_MOE_BASE {
   }
 
   template <typename... Args>
+  void stream_bf16_projection_part(Args&&... args) {
+    derived()->stream_bf16_projection_part(std::forward<Args>(args)...);
+  }
+
+  template <typename... Args>
   void write_weights_to_buffer(Args&&... args) const {
     derived_const()->write_weights_to_buffer(std::forward<Args>(args)...);
   }

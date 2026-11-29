@@ -211,6 +211,7 @@ def service(config,folder,plan):
         '--disable-shared-experts-fusion','--random-seed',str(plan['inputs']['seed']),
         '--skip-server-warmup','--enable-memory-saver','--enable-weights-cpu-backup','--sampling-backend','pytorch']
     env=environment(folder,False,runtime)
+    env['KTRL_EXCLUSIVE_CPU_PACKED'] = '1' if plan['actor']['exclusive_cpu_packed_weights'] else '0'
     save(folder/'launch.json',dict(argv=argv,environment=env_subset(env),name=name,port=port))
     with (folder/'server.log').open('x') as log:
         proc=subprocess.Popen(argv,env=env,cwd=REPO,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
@@ -455,6 +456,13 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                         with phase(current,'sleep_rollout'):
                             drain_rollout(client,current,'before-sleep')
                             save(current/'release.json',client.call('/release_memory_occupation',{},timeout=180))
+                            if plan['actor']['exclusive_cpu_packed_weights']:
+                                result = client.call('/update_weights_from_disk', dict(
+                                    model_path=f'ktrl-cpu-idle:v{actor_start}', load_format='ktrl_cpu_idle',
+                                    flush_cache=True), timeout=300)
+                                if not result.get('success'):
+                                    raise RuntimeError(f'Rollout CPU packed retirement failed: {result}')
+                                save(current/'cpu-packed-idle.json', result)
                             gpu_snapshot(current,'sleeping')
                             guard_gpu((pgid,), actor_pid=actor_proc.pid if actor_proc else None, devices=devices)
                         args=['-m','torch.distributed.run','--standalone',f'--nproc_per_node={actor_world}',
@@ -475,13 +483,14 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                                     (current/'actor').mkdir()
                                     save(current/'actor-ready.json',dict(step=step))
                                 wait_actor_round(actor_proc,current/'actor/accepted.json')
-                                if step == steps and actor_proc.wait(timeout=120) != 0:
+                                stream_pending = plan['actor']['stream_cpu_expert_publication'] and model_only
+                                if step == steps and not stream_pending and actor_proc.wait(timeout=120) != 0:
                                     raise RuntimeError(f"Resident Actor exited {actor_proc.returncode}")
                             else:
                                 run_worker(current,'actor',args,runtime=runtime,gpu=True,allowed=(pgid,))
-                        proof=json.loads((current/'actor/accepted.json').read_text())
-                        assert proof['updates']==updates_per_round and proof['start_step']==actor_start and proof['end_step']==actor_end
-                        assert proof['checkpoint_kind']==('model_only' if model_only else 'full')
+                        actor_proof=json.loads((current/'actor/accepted.json').read_text())
+                        assert actor_proof['updates']==updates_per_round and actor_proof['start_step']==actor_start and actor_proof['end_step']==actor_end
+                        assert actor_proof['checkpoint_kind']==('model_only' if model_only else 'full')
                         if step > 1:
                             for rank in range(actor_world):
                                 resumed=json.loads((current/f'actor/resume-rank{rank}.json').read_text())
@@ -530,6 +539,9 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                                 checkpoint=str(checkpoint),error=str(exc),action='stop owned rollout; forbid next generation',
                                 rank_failures=[json.loads(p.read_text()) for p in (out/'service').glob('publication-failed-rank*.json')]))
                             raise
+                        if resident_actor and step == steps and plan['actor']['stream_cpu_expert_publication'] and model_only:
+                            if actor_proc.wait(timeout=120) != 0:
+                                raise RuntimeError('Actor did not finish the complete projection publication')
                         save(current/'accepted.json',dict(updates=updates_per_round,output_tokens=tokens,generated_policy=policy,published_policy=f'v{actor_end}'))
                         from .metrics import batch_metrics
                         with (out/"metrics.jsonl").open("a") as log:
@@ -558,7 +570,7 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                 save(out/'accepted.json',dict(real_online_updates=updates, dataset_batches=steps, skipped_batches=steps-updates,
                     optimizer_steps=list(range(1,updates*updates_per_round+1)), optimizer_state_verified_before_updates=[i*updates_per_round+1 for i in range(1,updates)],
                     final_generation_policy=f'v{updates*updates_per_round}',
-                    final_checkpoint_kind=proof['checkpoint_kind'],
+                    final_checkpoint_kind=actor_proof['checkpoint_kind'],
                     resident_actor=resident_actor,
                     numerical_parity='deferred; no claim of actor-rollout numerical agreement'))
                 status='complete'

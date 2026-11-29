@@ -445,6 +445,7 @@ void bind_moe_sft_module(py::module_& moe_module, const char* name) {
            [](MoeClass& self, intptr_t gate, intptr_t up, intptr_t down, const std::string& path) {
              self.prepare_and_save_bwd((void*)gate, (void*)up, (void*)down, path);
            })
+      .def("invalidate_optimizer_grad_outputs", &MoeClass::invalidate_optimizer_grad_outputs)
       .def("submit_backward_repack", &MoeClass::submit_backward_repack)
       .def("wait_backward_repack", &MoeClass::wait_backward_repack)
       .def("get_profile_stats", &MoeClass::get_profile_stats, py::arg("reset") = false)
@@ -488,6 +489,16 @@ void bind_moe_module(py::module_& moe_module, const char* name) {
                   instance.reset_profile();
                 }) {
     moe_cls.def("profile_snapshot", &MoeClass::profile_snapshot).def("reset_profile", &MoeClass::reset_profile);
+  }
+
+  if constexpr (requires(MoeClass& instance) {
+                  instance.stream_bf16_projection(0, intptr_t{}, size_t{});
+                  instance.commit_bf16_stream();
+                }) {
+    moe_cls.def("stream_bf16_projection", &MoeClass::stream_bf16_projection,
+                py::arg("projection"), py::arg("source"), py::arg("bytes"),
+                py::call_guard<py::gil_scoped_release>())
+           .def("commit_bf16_stream", &MoeClass::commit_bf16_stream);
   }
 
   if constexpr (requires { MoeClass::implementation_revision(); }) {

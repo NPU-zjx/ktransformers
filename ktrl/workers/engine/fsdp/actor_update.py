@@ -22,6 +22,9 @@ from ktrl.trainer.grpo import policy_loss_sum, select_old_logp, token_tis_weight
 from ktrl.trainer.gradient_audit import watch_loss_scale, gradient_snapshot, verify_clip
 from ktrl.trainer.master_adamw import MasterAdamW
 from . import checkpoint_context
+from .cpu_residency import transition_gradients
+from .bounded_model_save import save_bounded_model
+from ktrl.weights.projection_stream import export_projection_index, wait_projection_export
 from .gradient_accumulation import BF16AccumulationTrainerMixin
 from .residency import GPUStateParking, release_cuda_gradients, release_unused_router_weights
 
@@ -288,9 +291,21 @@ class Evidence(TrainerCallback):
             trainer.args.output_dir = str(self.out / "trainer")
             full = bool(self.plan["save_freq"] and self.round_index % self.plan["save_freq"] == 0)
             trainer.args.save_only_model = not full
+            checks_complete = False
+            if self.plan['actor']['retire_cpu_gradients_during_rollout']:
+                self.check_postforward(model)
+                self.check_update_direction(model)
+                checks_complete = True
+                retired = transition_gradients(model, resume=False)
+                self.event('cpu_gradients_retired', **retired)
             trainer._save_checkpoint(model, None)
-            finish_round(trainer, self, model, model_only=not full, synchronize=True)
+            finish_round(trainer, self, model, model_only=not full, synchronize=True,
+                         checks_complete=checks_complete)
             if self.round_index == self.resident_rounds:
+                if getattr(self, 'projection_checkpoint', None) is not None:
+                    if dist.get_rank() == 0:
+                        wait_projection_export(self.projection_checkpoint)
+                    dist.barrier()
                 control.should_training_stop = True
                 return control
             self.previous_round = self.out
@@ -309,9 +324,24 @@ class Evidence(TrainerCallback):
                 time.sleep(0.2)
             if json.loads((next_round / "actor-ready.json").read_text())["step"] != self.round_index + 1:
                 raise RuntimeError(f"Controller released the wrong Actor step: {next_round}")
+            if getattr(self, 'projection_checkpoint', None) is not None:
+                if dist.get_rank() == 0:
+                    wait_projection_export(self.projection_checkpoint)
+                dist.barrier()
+                self.projection_checkpoint = None
             if trainer.rollout_state_parking.parked:
                 restored = trainer.rollout_state_parking.restore()
                 save(next_round/f"actor-restored-rank{self.rank}.json", restored)
+            if self.plan['actor']['exclusive_cpu_packed_weights']:
+                dist.barrier()
+                for layer in model._kt_wrappers:
+                    if layer.wrapper is not None:
+                        layer.wrapper.resume_packed_weights()
+                dist.barrier()
+                self.event('cpu_packed_restored', next_round=str(next_round))
+            if self.plan['actor']['retire_cpu_gradients_during_rollout']:
+                restored_cpu = transition_gradients(model, resume=True)
+                self.event('cpu_gradients_restored', **restored_cpu)
             dataset = FixedRows(next_round / "batch")
             validate_rows(dataset, self.plan)
             self.round_index += 1
@@ -396,7 +426,30 @@ class Evidence(TrainerCallback):
 class GRPOTrainer(BF16AccumulationTrainerMixin, Trainer):
     def _save_checkpoint(self, model, trial):
         started = time.monotonic()
-        super()._save_checkpoint(model, trial)
+        if self.evidence.plan['actor']['stream_cpu_expert_publication'] and self.args.save_only_model:
+            # KTRL-owned model-only protocol at this application's existing save
+            # extension point. Full persistent saves retain the original path.
+            if self.evidence.plan['model']['architecture'] != 'Qwen3MoeForCausalLM':
+                raise RuntimeError('M4 BF16 wire dtype is verified for Qwen3MoeForCausalLM only')
+            checkpoint = Path(self.args.output_dir) / f'checkpoint-{self.state.global_step}'
+            error = [None]
+            if dist.get_rank() == 0:
+                try:
+                    export_projection_index(model._kt_wrappers, checkpoint, self.state.global_step)
+                except Exception as exc:
+                    error[0] = repr(exc)
+            dist.broadcast_object_list(error, src=0)
+            if error[0]:
+                raise RuntimeError('Cannot create expert projection owner: ' + error[0])
+            saved = save_bounded_model(model, checkpoint, wire_bf16=True)
+            if dist.get_rank() == 0:
+                self.state.save_to_json(str(checkpoint/'trainer_state.json'))
+                model.config.save_pretrained(str(checkpoint))
+                save(self.evidence.out/'bounded-model-save.json', saved)
+            dist.barrier()
+            self.evidence.projection_checkpoint = checkpoint
+        else:
+            super()._save_checkpoint(model, trial)
         self.evidence.event("checkpoint_saved", seconds=time.monotonic() - started,
                             model_only=self.args.save_only_model)
 
@@ -631,7 +684,7 @@ def main(config_path, batch_dir, folder, restore_from=None, resume_training=Fals
     trainer.accelerator.state.fsdp_plugin.mixed_precision_policy=MixedPrecisionPolicy(
         param_dtype=torch.bfloat16,reduce_dtype=reduce_dtype)
     evidence.trainer=trainer
-    trainer.rollout_state_parking = GPUStateParking()
+    trainer.rollout_state_parking = GPUStateParking(slab_bytes=evidence.plan["actor"]["parking_slab_mib"] * 2**20)
     trainer.accelerator.state.fsdp_plugin.set_state_dict_type("FULL_STATE_DICT")
     # Trainer initializes the FSDP plugin in sharded mode and rejects model-only
     # saves in that mode. Enable them after selecting the native full export.
@@ -647,13 +700,21 @@ def main(config_path, batch_dir, folder, restore_from=None, resume_training=Fals
     dist.destroy_process_group()
 
 
-def finish_round(trainer, evidence, model, *, model_only, synchronize=False):
+def finish_round(trainer, evidence, model, *, model_only, synchronize=False, checks_complete=False):
     folder, dataset = evidence.out, evidence.data
     rank, world = dist.get_rank(), dist.get_world_size()
-    evidence.check_postforward(model)
-    evidence.check_update_direction(model)
+    if not checks_complete:
+        evidence.check_postforward(model)
+        evidence.check_update_direction(model)
     if rank == 0:
         save(folder/"native-expert-profile.json", collect_kt_sft_profile(model))
+    if synchronize and evidence.plan['actor']['exclusive_cpu_packed_weights']:
+        dist.barrier()
+        for layer in model._kt_wrappers:
+            if layer.wrapper is not None:
+                layer.wrapper.suspend_packed_weights()
+        dist.barrier()
+        evidence.event('cpu_packed_retired')
     assert trainer.state.global_step==evidence.target_step and len(trainer.seen)==len(dataset)//world
     all_uids=[None]*world
     dist.all_gather_object(all_uids,trainer.seen)

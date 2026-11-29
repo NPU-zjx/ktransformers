@@ -56,9 +56,50 @@ class GPUStateParking:
     No model/optimizer operation may run until restore() has completed. The
     device tensors, DTensors, shapes, strides, and optimizer keys are unchanged.
     """
-    def __init__(self):
+    def __init__(self, slab_bytes=0):
+        if type(slab_bytes) is not int or slab_bytes < 0:
+            raise ValueError('slab_bytes must be a nonnegative integer')
+        self.slab_bytes = slab_bytes
         self.buffers = {}
         self.parked = []
+        self.slabs = []
+        self._slab_layout = None
+
+    def _prepare_slabs(self, specifications):
+        layout = tuple(specifications)
+        if layout == self._slab_layout:
+            return
+        if self.parked:
+            raise RuntimeError('Cannot rebuild pinned slabs while state is parked')
+        # Previous CPU copies are idle; release them before allocating a new layout.
+        self.buffers.clear()
+        self.slabs.clear()
+        self._slab_layout = None
+        total = sum(size for _, size in layout)
+        for offset in range(0, total, self.slab_bytes):
+            self.slabs.append(torch.empty(min(self.slab_bytes, total-offset),
+                                         dtype=torch.uint8, pin_memory=True))
+        offset = 0
+        for key, size in layout:
+            chunks = []
+            consumed = 0
+            while consumed < size:
+                slab_id, within = divmod(offset, self.slab_bytes)
+                length = min(size-consumed, self.slabs[slab_id].numel()-within)
+                chunks.append((consumed, self.slabs[slab_id].narrow(0, within, length)))
+                consumed += length
+                offset += length
+            self.buffers[key] = chunks
+        self._slab_layout = layout
+
+    def _copy(self, device, cpu, *, to_cpu):
+        chunks = cpu if self.slab_bytes else [(0, cpu)]
+        for offset, buffer in chunks:
+            view = device.narrow(0, offset, buffer.numel())
+            if to_cpu:
+                buffer.copy_(view, non_blocking=True)
+            else:
+                view.copy_(buffer, non_blocking=True)
 
     @torch.no_grad()
     def park(self, model, optimizer):
@@ -68,6 +109,14 @@ class GPUStateParking:
         tensors = list(model.parameters())
         tensors.extend(v for state in optimizer.state.values() for v in state.values()
                        if isinstance(v, torch.Tensor))
+        if self.slab_bytes:
+            specifications = {}
+            for tensor in tensors:
+                if tensor.device.type == 'cuda':
+                    storage = local_tensor(tensor).untyped_storage()
+                    if storage.nbytes():
+                        specifications[storage._cdata] = storage.nbytes()
+            self._prepare_slabs(specifications.items())
         seen = set(); entries = []
         for tensor in tensors:
             if tensor.device.type != 'cuda':
@@ -79,14 +128,14 @@ class GPUStateParking:
             seen.add(key)
             byte_view = torch.empty(0, dtype=torch.uint8, device=local.device).set_(storage, 0, (size,), (1,))
             buffer = self.buffers.get(key)
-            if buffer is None or buffer.numel() != size:
+            if not self.slab_bytes and (buffer is None or buffer.numel() != size):
                 buffer = torch.empty(size, dtype=torch.uint8, pin_memory=True)
                 self.buffers[key] = buffer
             entries.append((storage, byte_view, buffer, size))
         torch.cuda.synchronize()
         copy_begin = time.perf_counter()
         for _, device, cpu, _ in entries:
-            cpu.copy_(device, non_blocking=True)
+            self._copy(device, cpu, to_cpu=True)
         torch.cuda.synchronize()
         copy_seconds = time.perf_counter() - copy_begin
         for storage, _, _, _ in entries:
@@ -94,6 +143,7 @@ class GPUStateParking:
         self.parked = entries
         torch.cuda.empty_cache()
         return dict(bytes=sum(e[3] for e in entries), storages=len(entries),
+                    slab_bytes=self.slab_bytes, slabs=len(self.slabs),
                     cpu_expert_transfer_bytes=0, copy_seconds=copy_seconds,
                     seconds=time.perf_counter()-begin)
 
@@ -106,7 +156,7 @@ class GPUStateParking:
             storage.resize_(size)
         copy_begin = time.perf_counter()
         for _, device, cpu, _ in self.parked:
-            device.copy_(cpu, non_blocking=True)
+            self._copy(device, cpu, to_cpu=False)
         torch.cuda.synchronize()
         result = dict(bytes=sum(e[3] for e in self.parked), storages=len(self.parked),
                       cpu_expert_transfer_bytes=0, copy_seconds=time.perf_counter()-copy_begin,

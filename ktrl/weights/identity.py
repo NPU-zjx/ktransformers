@@ -14,7 +14,8 @@ def sha256(path):
 def build_manifest(path):
     path=Path(path)
     index=json.loads((path/'kt_full_experts.index.json').read_text())
-    files={entry['file'] for entry in index['layers'].values()}
+    streaming=index.get('transport')=='ktrl-bf16-projection-stream-v1'
+    files=set() if streaming else {entry['file'] for entry in index['layers'].values()}
     files.update(p.name for p in path.glob('model*.safetensors'))
     files.update(['kt_full_experts.index.json','trainer_state.json'])
     if (path/'model.safetensors.index.json').exists():files.add('model.safetensors.index.json')
@@ -36,7 +37,10 @@ def validate_manifest(path,verify_content=True):
     step=json.loads((path/'trainer_state.json').read_text())['global_step']
     if type(step) is not int or step<1 or manifest['version_id']!=step:raise ValueError('Invalid policy version')
     index=json.loads((path/'kt_full_experts.index.json').read_text())
-    expected={entry['file'] for entry in index['layers'].values()}|{p.name for p in path.glob('model*.safetensors')}
+    streaming=index.get('transport')=='ktrl-bf16-projection-stream-v1'
+    expected=(set() if streaming else {entry['file'] for entry in index['layers'].values()})|{p.name for p in path.glob('model*.safetensors')}
+    if streaming and index['version']!=step:
+        raise ValueError('Streamed expert policy version differs from the model checkpoint')
     expected.update(['kt_full_experts.index.json','trainer_state.json'])
     if (path/'model.safetensors.index.json').exists():expected.add('model.safetensors.index.json')
     if not expected or not expected.issubset(manifest['files']):raise ValueError('Incomplete publication manifest')

@@ -7,7 +7,7 @@ def plan_actor(config, placement):
     label = "actor_rollout_ref.actor"
     fields(config, label, (
         "strategy", "world_size", "training_scope", "kt_num_gpu_experts",
-        "kt_num_threads", "kt_threadpool_count", "nonexpert_parameter_dtype", "reduce_dtype", "gradient_accumulation_dtype", "learning_rate", "ppo_mini_batch_size", "ppo_epochs", "shuffle", "data_loader_seed", "offload_gpu_state_during_rollout",
+        "kt_num_threads", "kt_threadpool_count", "nonexpert_parameter_dtype", "reduce_dtype", "gradient_accumulation_dtype", "learning_rate", "ppo_mini_batch_size", "ppo_epochs", "shuffle", "data_loader_seed", "offload_gpu_state_during_rollout", "retire_cpu_gradients_during_rollout", "parking_slab_mib", "exclusive_cpu_packed_weights", "stream_cpu_expert_publication",
     ))
     strategy = require(config.get("strategy", "fsdp2"), f"{label}.strategy", ("fsdp2",))
     scope = require(config.get("training_scope", "full"), f"{label}.training_scope", ("full",))
@@ -20,7 +20,20 @@ def plan_actor(config, placement):
     offload = config.get("offload_gpu_state_during_rollout", False)
     if type(offload) is not bool:
         raise ValueError(f"{label}.offload_gpu_state_during_rollout must be boolean")
+    retire = config.get("retire_cpu_gradients_during_rollout", False)
+    if type(retire) is not bool:
+        raise ValueError(f"{label}.retire_cpu_gradients_during_rollout must be boolean")
+    exclusive = config.get("exclusive_cpu_packed_weights", False)
+    if type(exclusive) is not bool or (exclusive and not retire):
+        raise ValueError(f"{label}.exclusive_cpu_packed_weights requires boolean true and CPU gradient retirement")
+    streaming = config.get("stream_cpu_expert_publication", False)
+    if type(streaming) is not bool or (streaming and not exclusive):
+        raise ValueError(f"{label}.stream_cpu_expert_publication requires exclusive CPU packed residency")
     return {
+        "stream_cpu_expert_publication": streaming,
+        "exclusive_cpu_packed_weights": exclusive,
+        "retire_cpu_gradients_during_rollout": retire,
+        "parking_slab_mib": integer(config.get("parking_slab_mib", 0), f"{label}.parking_slab_mib", 0, 512),
         "offload_gpu_state_during_rollout": offload,
         "ppo_mini_batch_size": (integer(config["ppo_mini_batch_size"], f"{label}.ppo_mini_batch_size")
                                 if "ppo_mini_batch_size" in config else None),

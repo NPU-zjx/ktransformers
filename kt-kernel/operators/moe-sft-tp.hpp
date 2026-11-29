@@ -647,6 +647,14 @@ class TP_MOE_SFT : public TP_MOE<T> {
   bool optimizer_grad_outputs_initialized_ = false;
 
  public:
+  // Caller must drain CPUInfer/backward/repack before retiring Python buffers.
+  // Always reset, even when a replacement allocation reuses the same address.
+  void invalidate_optimizer_grad_outputs() {
+    optimizer_grad_outputs_initialized_ = false;
+    optimizer_grad_output_ptrs_.fill(nullptr);
+    optimizer_grad_window_active_experts_.clear();
+  }
+
   TP_MOE_SFT(const MOESFTConfig& config)
       : Base(static_cast<const GeneralMOEConfig&>(config), make_sft_part_factory(config)), sft_config(config) {
     printf("Creating TP_MOE_SFT layer %d\n", config.layer_idx);

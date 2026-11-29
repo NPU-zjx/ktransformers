@@ -234,9 +234,51 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
 
         self._moe_class = moe_class
 
+    def suspend_packed_weights(self) -> None:
+        """Release the private packed owner after all forward/backward consumers."""
+        import sys
+        self._check_gradient_residency_idle()
+        if self.method != "AMXBF16_SFT" or not getattr(self, "_full_grad_suspended", False):
+            raise RuntimeError("Packed retirement requires pure BF16 full mode with retired gradients")
+        if getattr(self, "_packed_suspended", False):
+            raise RuntimeError("Packed weights already suspended")
+        if getattr(self, "_pending_inference_output_cpu", None) is not None:
+            raise RuntimeError("An inference forward is pending")
+        if sys.getrefcount(self.moe) != 2:
+            raise RuntimeError("External native owner reference prevents packed retirement")
+        self.cpu_infer.sync()
+        for event, _ in self._inference_inflight:
+            event.synchronize()
+        self._inference_inflight.clear()
+        self.moe = None
+        self._packed_suspended = True
+
+    def resume_packed_weights(self) -> None:
+        if not getattr(self, "_packed_suspended", False) or self.moe is not None:
+            raise RuntimeError("Packed weights are not suspended")
+        config = self._native_residency_config
+        config.gate_proj = self.gate_proj_buf.data_ptr()
+        config.up_proj = self.up_proj_buf.data_ptr()
+        config.down_proj = self.down_proj_buf.data_ptr()
+        native = self._moe_class(config)
+        self.cpu_infer.submit(native.load_weights_task())
+        self.cpu_infer.sync()
+        if config.share_backward_bb:
+            # A process-global shared pool can still claim this layer ID from
+            # the destroyed owner. Publish the new owner's backward packing
+            # even when the object address/layer ID is reused.
+            native.submit_backward_repack()
+            native.wait_backward_repack()
+        self.moe = native
+        self._base_weights_dirty = False
+        self._packed_suspended = False
+        self._packed_allocation_generation = getattr(self, "_packed_allocation_generation", 0) + 1
+
     # ========== Template method: C++ task construction ==========
 
     def _make_forward_task(self, buffer: KExpertsSFTBuffer, save_for_backward: bool):
+        if getattr(self, "_packed_suspended", False):
+            raise RuntimeError("Resume packed weights before forward")
         return self.moe.forward_sft_task(
             buffer.bsz_tensor.data_ptr(),
             self.num_experts_per_tok,
@@ -433,6 +475,7 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
 
             gc.collect()
 
+        self._native_residency_config = config
         self.moe = self._moe_class(config)
 
         self.cpu_infer.submit(self.moe.load_weights_task())

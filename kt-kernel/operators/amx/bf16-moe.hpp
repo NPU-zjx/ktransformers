@@ -65,6 +65,33 @@ class AMX_BF16_MOE_TP : public AMX_MOE_BASE<T, AMX_BF16_MOE_TP<T>> {
 
   ~AMX_BF16_MOE_TP() = default;
 
+  // A full-layer BF16 projection is borrowed for this synchronous call only.
+  // Gate/up split N; down splits K and needs a bounded per-expert row copy.
+  void stream_bf16_projection_part(int projection, const ggml_bf16_t* source, int full_intermediate) {
+    auto pool = config_.pool->get_subpool(tp_part_idx);
+    pool->do_work_stealing_job(config_.expert_num, nullptr, [&](int expert) {
+      const size_t hidden = config_.hidden_size;
+      const size_t intermediate = config_.intermediate_size;
+      const ggml_bf16_t* base = source + size_t(expert) * full_intermediate * hidden;
+      if (projection < 2) {
+        const ggml_bf16_t* part = base + size_t(tp_part_idx) * intermediate * hidden;
+        auto& target = projection == 0 ? gate_bb_[expert] : up_bb_[expert];
+        const int nth = T::recommended_nth(config_.intermediate_size);
+        for (int ith = 0; ith < nth; ++ith) {
+          target->from_mat(const_cast<ggml_bf16_t*>(part), ith, nth);
+        }
+      } else {
+        // The BF16 BufferB API reads src without modifying it; strided packing
+        // consumes the K slice directly and allocates no intermediate raw copy.
+        auto* part = const_cast<ggml_bf16_t*>(base + size_t(tp_part_idx) * intermediate);
+        const int nth = T::recommended_nth(config_.hidden_size);
+        for (int ith = 0; ith < nth; ++ith) {
+          down_bb_[expert]->from_mat_strided(part, full_intermediate, ith, nth);
+        }
+      }
+    }, nullptr);
+  }
+
   // ============================================================================
   // CRTP buffer creation - without group_size
   // ============================================================================
@@ -439,6 +466,28 @@ class TP_MOE<AMX_BF16_MOE_TP<K>> : public TP_MOE<AMX_MOE_BASE<K, AMX_BF16_MOE_TP
  public:
   using Base = TP_MOE<AMX_MOE_BASE<K, AMX_BF16_MOE_TP<K>>>;
   using Base::Base;
+  int streamed_projection_count_ = 0;
+
+  void stream_bf16_projection(int projection, intptr_t source, size_t bytes) {
+    const size_t expected = size_t(this->config.expert_num) * this->config.hidden_size *
+                            this->config.intermediate_size * sizeof(ggml_bf16_t);
+    if (this->weights_loaded || projection != streamed_projection_count_ || projection < 0 || projection > 2 ||
+        source == 0 || bytes != expected || this->config.num_gpu_experts != 0) {
+      throw std::invalid_argument("Invalid BF16 projection stream state, order, size or placement");
+    }
+    this->config.pool->dispense_backend()->do_numa_job([&, this](int i) {
+      this->tps[i]->stream_bf16_projection_part(projection, reinterpret_cast<const ggml_bf16_t*>(source),
+                                               this->config.intermediate_size);
+    });
+    ++streamed_projection_count_;
+  }
+
+  void commit_bf16_stream() {
+    if (this->weights_loaded || streamed_projection_count_ != 3) {
+      throw std::runtime_error("All three BF16 projections must be loaded exactly once before commit");
+    }
+    this->weights_loaded = true;
+  }
 
   void load_weights() override {
     auto& config = this->config;

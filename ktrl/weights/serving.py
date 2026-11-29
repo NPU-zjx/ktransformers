@@ -24,9 +24,17 @@ def install():
     def parameter_hashes(model, stage):
         records = {}
         for name, parameter in model.named_parameters():
-            data = parameter.detach().cpu().contiguous()
-            records[name] = {'shape': list(data.shape), 'dtype': str(data.dtype),
-                             'sha256': hashlib.sha256(data.view(torch.uint8).numpy().tobytes()).hexdigest()}
+            value = parameter.detach()
+            if not value.is_contiguous():
+                raise RuntimeError('Publication hashing requires a contiguous parameter: ' + name)
+            raw = value.view(torch.uint8).reshape(-1)
+            checksum = hashlib.sha256()
+            for offset in range(0, raw.numel(), 16 * 2**20):
+                chunk = raw[offset:offset + 16 * 2**20].cpu()
+                checksum.update(memoryview(chunk.numpy()))
+                del chunk
+            records[name] = {'shape': list(value.shape), 'dtype': str(value.dtype),
+                             'sha256': checksum.hexdigest()}
         (root / f'parameters-{stage}-rank{dist.get_rank()}.json').write_text(json.dumps(records))
 
     if os.environ.get("KTRL_FORWARD_TRACE"):
@@ -51,7 +59,13 @@ def install():
 
     NativeMoEWrapper._create_loader = staticmethod(create_loader)
     original_expert_load=NativeMoEWrapper.load_weights
+    stream_state = {'receiver': None}
     def load_expert(self,*args,**kwargs):
+        if stream_state['receiver'] is not None:
+            from .projection_stream import load_native_projection_layer
+            mapping=args[0] if args else kwargs['physical_to_logical_map_cpu']
+            load_native_projection_layer(self,mapping,stream_state['receiver'],root)
+            return None
         result=original_expert_load(self,*args,**kwargs)
         if (Path(self.weight_path)/'kt_full_experts.index.json').exists():
             mapping=args[0] if args else kwargs['physical_to_logical_map_cpu']
@@ -64,6 +78,13 @@ def install():
         return result
     NativeMoEWrapper.load_weights=load_expert
     original_replay = CudaGraphRunner.replay
+    version['cpu_retired'] = False
+    original_forward = ModelRunner.forward
+    def guarded_forward(self, *args, **kwargs):
+        if version['cpu_retired']:
+            raise RuntimeError('Rollout CPU packed owner is retired; publish a complete new version first')
+        return original_forward(self, *args, **kwargs)
+    ModelRunner.forward = guarded_forward
     counts = {}
 
     def flush_replay_counts():
@@ -123,6 +144,38 @@ def install():
             # GPU barrier would start the NCCL watchdog during that CPU work.
             publication_group = dist.new_group(backend="gloo", timeout=publication_timeout)
         flush_replay_counts()
+        if load_format == 'ktrl_cpu_idle':
+            if os.environ.get('KTRL_EXCLUSIVE_CPU_PACKED') != '1':
+                return False, 'Exclusive CPU packed residency is disabled'
+            errors = [None] * dist.get_world_size()
+            error = None
+            try:
+                if model_path != 'ktrl-cpu-idle:' + version['value'] or version['failed'] or version['updating']:
+                    raise RuntimeError('Invalid CPU retirement version/state')
+                methods = [module.quant_method for module in self.model.modules()
+                           if type(getattr(module, 'quant_method', None)).__name__ == 'KTEPWrapperMethod']
+                import sys
+                for method in methods:
+                    wrapper = method.wrapper
+                    if wrapper is not None:
+                        if wrapper.method != 'BF16' or wrapper.moe is None or sys.getrefcount(wrapper.moe) != 2:
+                            raise RuntimeError('CPU packed backend is unsupported, already retired or externally owned')
+                        wrapper.cpu_infer.sync()
+                torch.cuda.synchronize()
+            except Exception as exc:
+                error = repr(exc)
+            dist.all_gather_object(errors, error, group=publication_group)
+            if any(errors):
+                return False, f'CPU retirement preflight failed: {errors}'
+            version['cpu_retired'] = True
+            dist.monitored_barrier(group=publication_group, timeout=publication_timeout)
+            for method in methods:
+                if method.wrapper is not None:
+                    method.wrapper.moe = None
+            dist.monitored_barrier(group=publication_group, timeout=publication_timeout)
+            (root/f'cpu-retired-{version["value"]}-rank{dist.get_rank()}.json').write_text(
+                json.dumps(dict(version=version['value'], retired=True, time_unix_ns=time.time_ns())))
+            return True, 'CPU packed owners retired at drained idle boundary'
         path = Path(model_path)
         error=None
         try:
@@ -136,11 +189,19 @@ def install():
         if step < 1:
             return False, 'Invalid policy step'
         # Validate all files before mutation. A failed publication poisons generation.
-        index = ExpertCheckpoint(path)
-        for item in index.index["layers"].values():
-            file = path / item["file"]
-            if file.parent != path or file.stat().st_size != item["size_bytes"]:
-                return False, "Incomplete expert checkpoint"
+        raw_index = json.loads((path/'kt_full_experts.index.json').read_text())
+        streaming = raw_index.get('transport') == 'ktrl-bf16-projection-stream-v1'
+        if streaming:
+            from types import SimpleNamespace
+            index = SimpleNamespace(index=raw_index)
+            if raw_index['version'] != step or not version['cpu_retired']:
+                return False, 'Stream publication requires the matching version and retired CPU owners'
+        else:
+            index = ExpertCheckpoint(path)
+            for item in index.index["layers"].values():
+                file = path / item["file"]
+                if file.parent != path or file.stat().st_size != item["size_bytes"]:
+                    return False, "Incomplete expert checkpoint"
         if version["checkpoint"] == str(path):
             if version.get('manifest_sha256')!=manifest_sha:
                 return False,'Same checkpoint path has changed content'
@@ -178,6 +239,19 @@ def install():
                             loaded.append({"name": key, "bytes": tensor.numel() * tensor.element_size()})
                             yield key, tensor
             self.model.load_weights(tensors())
+            if streaming:
+                # Release only fresh nonexpert publication file cache, after all
+                # rank copies have consumed and unmapped their source tensors.
+                torch.cuda.synchronize()
+                dist.monitored_barrier(group=publication_group, timeout=publication_timeout)
+                if dist.get_rank() == 0:
+                    for file in sorted(path.glob('model*.safetensors')):
+                        descriptor = os.open(file, os.O_RDONLY | os.O_NOFOLLOW)
+                        try:
+                            os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_DONTNEED)
+                        finally:
+                            os.close(descriptor)
+                dist.monitored_barrier(group=publication_group, timeout=publication_timeout)
             injection=root/'inject-publication-failure.json'
             if injection.exists():
                 fault=json.loads(injection.read_text())
@@ -199,11 +273,18 @@ def install():
             assert expected_router is not None
             assert router_value == expected_router
             expert_load_start = time.monotonic()
+            if streaming and dist.get_rank() == 0:
+                from .projection_stream import ProjectionReceiver
+                stream_state['receiver'] = ProjectionReceiver(raw_index)
             for module, method in methods:
                 method.process_weights_after_loading(module)
+            if stream_state['receiver'] is not None:
+                stream_state['receiver'].finish()
+                stream_state['receiver'] = None
             expert_load_seconds = time.monotonic() - expert_load_start
             parameter_hashes(self.model, f'published-v{step}')
             dist.monitored_barrier(group=publication_group, timeout=publication_timeout)
+            version['cpu_retired'] = False
             graph_start = time.monotonic()
             self.init_device_graphs()
             torch.cuda.synchronize()

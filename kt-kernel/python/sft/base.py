@@ -373,6 +373,8 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
     def _prepare_authoritative_optimizer_grad_write(self, optimizer_grad_scale: float) -> bool:
         if self._authoritative_grad_submission_pending:
             raise RuntimeError("An authoritative optimizer-gradient backward submission is already pending")
+        if getattr(self, "_full_grad_suspended", False):
+            raise RuntimeError("Resume full gradient buffers before backward")
         scale = float(optimizer_grad_scale)
         if not math.isfinite(scale) or scale <= 0.0:
             raise ValueError(f"optimizer_grad_scale must be finite and positive, got {optimizer_grad_scale}")
@@ -438,6 +440,70 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
             raise ValueError(f"lora_dropout must be in [0, 1), got {lora_dropout}")
         if max_cache_depth <= 0:
             raise ValueError(f"max_cache_depth must be positive, got {max_cache_depth}")
+
+    def _check_gradient_residency_idle(self) -> None:
+        if not self._uses_authoritative_optimizer_grads or not self._full_weight_grad or self.lora_rank:
+            raise RuntimeError("Gradient residency supports CPU authoritative full BF16 without LoRA only")
+        if (self._authoritative_grad_submission_pending or self._cache_depth
+                or getattr(self, "_async_bwd_qlen", None) is not None
+                or getattr(self, "_async_fwd_qlen", None) is not None
+                or getattr(self, "_backward_repack_pending", False)):
+            raise RuntimeError("Cannot change gradient residency while work is pending")
+        if not callable(getattr(self.moe, "invalidate_optimizer_grad_outputs", None)):
+            raise RuntimeError("M1 requires a rebuilt native gradient invalidation API")
+
+    def suspend_full_weight_grad_buffers(self) -> int:
+        """Retire known owners at a closed optimizer boundary; no Parameter changes.
+
+        External tensor aliases are forbidden by the caller's ownership contract.
+        Returned bytes describe storage capacity, not physical pages reclaimed.
+        """
+        self._check_gradient_residency_idle()
+        if getattr(self, "_full_grad_suspended", False):
+            raise RuntimeError("Full gradients are already suspended")
+        if self.validate_authoritative_optimizer_grad_state() != "closed":
+            raise RuntimeError("Close the optimizer gradient window before suspending")
+        import sys
+        from torch.multiprocessing.reductions import StorageWeakRef
+        use_count = getattr(torch._C, "_storage_Use_Count", None)
+        if not callable(use_count):
+            raise RuntimeError("Cannot validate gradient storage ownership on this PyTorch")
+        for entry in self._authoritative_optimizer_grads:
+            # Exactly two known Python owners: wrapper field and registry entry.
+            # The argument passed to getrefcount contributes one temporary owner.
+            reference = StorageWeakRef(entry.grad_view.untyped_storage())
+            if sys.getrefcount(entry.grad_view) != 3 or use_count(reference.cdata) != 1:
+                raise RuntimeError("External gradient tensor/storage alias prevents retirement")
+        self.cpu_infer.sync()
+        self.moe.invalidate_optimizer_grad_outputs()
+        capacity = sum(getattr(self, "grad_" + name + "_proj_buf").untyped_storage().nbytes()
+                       for name in ("gate", "up", "down"))
+        self._authoritative_optimizer_grads.clear()
+        self.grad_gate_proj_buf = self.grad_up_proj_buf = self.grad_down_proj_buf = None
+        self._full_grad_suspended = True
+        return capacity
+
+    def resume_full_weight_grad_buffers(self) -> int:
+        """Rebind fresh buffers; native first use must initialize every expert."""
+        self._check_gradient_residency_idle()
+        if not getattr(self, "_full_grad_suspended", False):
+            raise RuntimeError("Full gradients are not suspended")
+        self.cpu_infer.sync()
+        self.moe.invalidate_optimizer_grad_outputs()
+        # Allocate before committing, so allocation failure leaves a suspended state.
+        buffers = [torch.empty_like(getattr(self, name + "_proj_buf"))
+                   for name in ("gate", "up", "down")]
+        try:
+            for name, buffer in zip(("gate", "up", "down"), buffers):
+                self.register_authoritative_optimizer_grad(
+                    "base." + name + "_proj", getattr(self, name + "_proj_buf"), buffer)
+        except BaseException:
+            self._authoritative_optimizer_grads.clear()
+            raise
+        self.grad_gate_proj_buf, self.grad_up_proj_buf, self.grad_down_proj_buf = buffers
+        self._full_grad_suspended = False
+        self._full_grad_allocation_generation = getattr(self, "_full_grad_allocation_generation", 0) + 1
+        return sum(buffer.untyped_storage().nbytes() for buffer in buffers)
 
     # ========== Full weight grad methods ==========
 
