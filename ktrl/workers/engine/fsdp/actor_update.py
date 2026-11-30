@@ -29,6 +29,7 @@ from .cpu_residency import (
     verify_packed_weight_allocator,
 )
 from .bounded_model_save import save_bounded_model
+from ktrl.weights.publication_trace import profiled
 from ktrl.weights.projection_stream import (
     cancel_projection_export,
     export_projection_index,
@@ -37,6 +38,7 @@ from ktrl.weights.projection_stream import (
 )
 from .gradient_accumulation import BF16AccumulationTrainerMixin
 from .residency import GPUStateParking, release_cuda_gradients, release_unused_router_weights
+from .train_breakdown import TrainBreakdownProfiler
 
 
 def save(path, data):
@@ -148,7 +150,7 @@ class Evidence(TrainerCallback):
         self._last_released_step = start_step
 
     def event(self, phase, **fields):
-        item = dict(phase=phase, rank=self.rank, time_unix_ns=time.time_ns(),
+        item = dict(phase=phase, rank=self.rank, time_unix_ns=time.time_ns(), monotonic_ns=time.monotonic_ns(),
                     allocated=torch.cuda.memory_allocated(), reserved=torch.cuda.memory_reserved(), **fields)
         with (self.out / f"events-rank{self.rank}.jsonl").open("a") as f:
             f.write(json.dumps(item, allow_nan=False) + "\n")
@@ -223,6 +225,8 @@ class Evidence(TrainerCallback):
             optimizer_class=type(getattr(optimizer,"optimizer",optimizer)).__name__,
             normalization="native Trainer divides by GAS, FSDP2 averages over ranks, KT owner applies 1/world on native backward"))
         self.probe_before = self.probe(model)
+        if os.environ.get("KTRL_TRAIN_BREAKDOWN", "0") == "1" and getattr(trainer, "train_breakdown", None) is None:
+            trainer.train_breakdown = TrainBreakdownProfiler(model)
         self.event("begin", wrappers=len(model._kt_wrappers), cpu_owned=len(cpu))
         trainer.freeze_old_logp(model)
 
@@ -256,6 +260,7 @@ class Evidence(TrainerCallback):
             with (self.out / f"optimizer-started-step{state.global_step + 1}.json").open("x") as f:
                 json.dump({"attempt":self.out.name, "step":int(state.global_step)+1,"time":time.time()},f)
         dist.barrier()
+        self._optimizer_start_ns = time.monotonic_ns()
         self.event("optimizer_start")
 
     def on_optimizer_step(self, args, state, control, optimizer, model, **kwargs):
@@ -284,6 +289,17 @@ class Evidence(TrainerCallback):
                 step=int(st["step"].item()),examples=examples))
         save(self.out / f"update-rank{self.rank}.json",records)
         self.event("optimizer_return")
+        tb = getattr(self.trainer, "train_breakdown", None)
+        if tb is not None and getattr(self, "_optimizer_start_ns", None) is not None:
+            tb.record_optimizer_step(
+                self.out / f"train-breakdown-rank{self.rank}.jsonl",
+                rank=self.rank,
+                optimizer_step=int(state.global_step) + 1,
+                start_ns=self._optimizer_start_ns,
+                end_ns=time.monotonic_ns(),
+                grad_norm=getattr(self.trainer, "grad_norm", None),
+            )
+            self._optimizer_start_ns = None
 
     def _handle_post_publication_release(self, model, trainer):
         """Wait for versioned post-publication release signal, close ProjectionServer, retire/noop BF16, and ACK."""
@@ -575,6 +591,7 @@ class Evidence(TrainerCallback):
 
 
 class GRPOTrainer(BF16AccumulationTrainerMixin, Trainer):
+    @profiled('actor_checkpoint_export')
     def _save_checkpoint(self, model, trial):
         started = time.monotonic()
         for layer in getattr(model, '_kt_wrappers', ()):
@@ -590,7 +607,10 @@ class GRPOTrainer(BF16AccumulationTrainerMixin, Trainer):
             error = [None]
             if dist.get_rank() == 0:
                 try:
-                    export_projection_index(model._kt_wrappers, checkpoint, self.state.global_step)
+                    export_projection_index(
+                        model._kt_wrappers, checkpoint, self.state.global_step,
+                        producer_hash_workers=self.evidence.plan['actor']['publication']['producer_hash_workers'],
+                    )
                 except Exception as exc:
                     error[0] = repr(exc)
             dist.broadcast_object_list(error, src=0)
@@ -699,8 +719,20 @@ class GRPOTrainer(BF16AccumulationTrainerMixin, Trainer):
             weights = token_tis_weights(old, sampling, threshold)
             self.evidence.event("rollout_token_tis", uid=uid, threshold=threshold,
                                 mean_weight=weights.mean().item(), max_weight=weights.max().item())
+        tb = getattr(self, "train_breakdown", None)
         self.evidence.event("actor_forward_start", uid=uid)
+        if tb is not None:
+            tb.begin_forward(
+                uid=uid,
+                optimizer_step=int(self.state.global_step),
+                ppo_epoch=inputs["ppo_epoch"],
+                minibatch=inputs["minibatch"],
+                prompt_tokens=int(ids.shape[1] - n),
+                response_tokens=int(n),
+            )
         current = token_logp()
+        if tb is not None:
+            tb.end_forward()
         assert torch.isfinite(current).all()
         ratio = (current.detach() - old).exp()
         advantage = inputs["advantage"]
@@ -720,12 +752,21 @@ class GRPOTrainer(BF16AccumulationTrainerMixin, Trainer):
         self.seen.append(uid)
         self.step_seen.append(uid)
         self.evidence.event("backward_start", uid=uid, loss=loss.detach().item(), optimizer_step=self.state.global_step, old_new_max=(current.detach()-old).abs().max().item())
+        if tb is not None:
+            tb.begin_backward()
         return loss
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         loss = super().training_step(model, inputs, num_items_in_batch)
         torch.cuda.synchronize()
         self.evidence.event("backward_complete", uid=inputs["uid"], microbatch=len(self.seen))
+        tb = getattr(self, "train_breakdown", None)
+        if tb is not None:
+            tb.end_backward_and_record(
+                self.evidence.out / f"train-breakdown-rank{self.evidence.rank}.jsonl",
+                rank=self.evidence.rank,
+                microbatch=len(self.seen),
+            )
         return loss
 
     def on_bf16_accumulation(self, snapshot, accumulator):

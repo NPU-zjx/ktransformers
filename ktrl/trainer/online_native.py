@@ -20,6 +20,7 @@ from ktrl.configs.recipe import REPO, load_plan, plan_runtime
 from ktrl.workers.rollout.sglang.smoke import SGLangClient,validate_response,wait_ready
 from .online import save,phase,gpu_snapshot
 from ktrl.weights.identity import build_manifest, sha256
+from ktrl.weights.publication_trace import profiled
 
 def environment(out, actor, runtime):
     (out/'tmp').mkdir(parents=True,exist_ok=True)
@@ -244,6 +245,7 @@ def drain_rollout(client,folder,label):
             time.sleep(.1)
 
 
+@profiled('control_probe')
 def control_probe(client,folder,prompt,version,seed=42):
     save(folder/'capture-next-prefill.json',dict(filename=f'{version}-control-logits.pt'))
     result=client.generate(dict(input_ids=prompt,sampling_params=dict(temperature=0,max_new_tokens=2,ignore_eos=True,sampling_seed=seed)))

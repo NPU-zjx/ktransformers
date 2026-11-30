@@ -7,6 +7,8 @@ import time
 from datetime import timedelta
 from pathlib import Path
 
+from .publication_trace import publication_span, profiled
+
 
 def install():
     import torch
@@ -21,6 +23,7 @@ def install():
 
     root = Path(os.environ["KTRL_PUBLICATION_OUTPUT"])
     version = {"value": "v0", "checkpoint": None, "failed": False, "updating": False}
+    @profiled('serving_parameter_hashes')
     def parameter_hashes(model, stage):
         records = {}
         for name, parameter in model.named_parameters():
@@ -238,11 +241,13 @@ def install():
                             tensor = source.get_tensor(key)
                             loaded.append({"name": key, "bytes": tensor.numel() * tensor.element_size()})
                             yield key, tensor
-            self.model.load_weights(tensors())
+            with publication_span('nonexpert_load_call', version=step):
+                self.model.load_weights(tensors())
             if streaming:
                 # Release only fresh nonexpert publication file cache, after all
                 # rank copies have consumed and unmapped their source tensors.
-                torch.cuda.synchronize()
+                with publication_span('nonexpert_existing_cuda_sync', version=step):
+                    torch.cuda.synchronize()
                 dist.monitored_barrier(group=publication_group, timeout=publication_timeout)
                 if dist.get_rank() == 0:
                     for file in sorted(path.glob('model*.safetensors')):
@@ -276,8 +281,9 @@ def install():
             if streaming and dist.get_rank() == 0:
                 from .projection_stream import ProjectionReceiver
                 stream_state['receiver'] = ProjectionReceiver(raw_index)
-            for module, method in methods:
-                method.process_weights_after_loading(module)
+            with publication_span('expert_load_total', version=step):
+                for module, method in methods:
+                    method.process_weights_after_loading(module)
             if stream_state['receiver'] is not None:
                 stream_state['receiver'].finish()
                 stream_state['receiver'] = None
@@ -286,8 +292,9 @@ def install():
             dist.monitored_barrier(group=publication_group, timeout=publication_timeout)
             version['cpu_retired'] = False
             graph_start = time.monotonic()
-            self.init_device_graphs()
-            torch.cuda.synchronize()
+            with publication_span('graph_recapture', version=step):
+                self.init_device_graphs()
+                torch.cuda.synchronize()
             graph_capture_seconds = time.monotonic() - graph_start
             dist.monitored_barrier(group=publication_group, timeout=publication_timeout)
             rank = dist.get_rank()
@@ -308,10 +315,18 @@ def install():
             version["value"] = label
             version["failed"] = False
             version["updating"] = False
+            with publication_span('serving_rank_ready', version=step, rank=rank):
+                pass
             return True, f'Published Actor step {step}'
         except Exception as exc:
             import traceback
             traceback.print_exc()
+            if stream_state['receiver'] is not None:
+                try:
+                    stream_state['receiver'].close()
+                except Exception:
+                    pass
+                stream_state['receiver'] = None
             (root/f'publication-failed-rank{dist.get_rank()}.json').write_text(json.dumps(dict(
                 checkpoint=str(path),policy_version=label,manifest_sha256=manifest_sha,error=str(exc),
                 exit_code=81,failed_closed=True)))

@@ -1,4 +1,7 @@
-"""One-owner, one-slot BF16 expert publication; no persistent checkpoint substitution."""
+"""One-owner BF16 expert publication with optional bounded multi-slot pipeline; no persistent checkpoint substitution."""
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import contextvars
 import hashlib
 import json
 import mmap
@@ -12,8 +15,34 @@ import uuid
 
 import torch
 
+from .publication_hash import projection_digests, resolve_hash_workers, validate_workers
+from .publication_trace import publication_span, profiled
+
 PROTOCOL = 'ktrl-bf16-projection-stream-v1'
 NAMES = ('gate', 'up', 'down')
+
+
+def _parse_stream_slots():
+    raw = os.environ.get('KTRL_PUBLICATION_STREAM_SLOTS', '1')
+    try:
+        slots = int(raw)
+    except ValueError as exc:
+        raise ValueError('Projection stream slots must be an integer in [1, 4]') from exc
+    if not 1 <= slots <= 4:
+        raise ValueError('Projection stream slots must be in [1, 4]')
+    raw_workers = os.environ.get('KTRL_PUBLICATION_CONSUMER_HASH_WORKERS')
+    if raw_workers is None:
+        consumer_workers = 1 if slots == 1 else slots
+    else:
+        try:
+            consumer_workers = int(raw_workers)
+        except ValueError as exc:
+            raise ValueError('Consumer projection hash workers must be an integer') from exc
+    if slots == 1 and consumer_workers != 1:
+        raise ValueError('Single-slot projection stream requires consumer hash workers == 1')
+    if not 1 <= consumer_workers <= slots:
+        raise ValueError('Consumer projection hash workers must be in [1, stream_slots]')
+    return slots, consumer_workers
 
 
 def digest(tensor):
@@ -38,38 +67,70 @@ def receive(stream):
 
 
 class ProjectionServer:
-    def __init__(self, wrappers, version, output):
+    @profiled('projection_owner_create')
+    def __init__(self, wrappers, version, output, *, producer_hash_workers=None):
+        hash_workers = (resolve_hash_workers()[0] if producer_hash_workers is None
+                        else validate_workers(producer_hash_workers))
+        slot_count, consumer_hash_workers = _parse_stream_slots()
+        self.slot_count = slot_count
+        self.consumer_hash_workers = consumer_hash_workers
         self.version, self.output = version, Path(output)
         self.nonce = uuid.uuid4().hex
         self.socket_path = '/tmp/ktrl-' + self.nonce + '.sock'
         self.slot_path = '/dev/shm/ktrl-' + self.nonce
         self.parameters, layers = {}, {}
         self.records = []
-        for wrapper in sorted(wrappers, key=lambda w: int(w.layer_idx)):
-            backend = getattr(wrapper, 'wrapper', wrapper)
-            if getattr(backend, '_bf16_compute_retired', False):
-                raise RuntimeError('Cannot export projection stream while BF16 compute copy is retired')
-            layer = str(wrapper.layer_idx)
-            shapes, checksums = {}, {}
-            for projection, name in enumerate(NAMES):
-                parameter = getattr(backend, name + '_proj_buf')
-                if getattr(parameter, '_ktrl_bf16_compute_retired', False) or parameter.numel() == 0:
-                    raise RuntimeError('Cannot export retired or zero-storage BF16 expert parameter')
-                if parameter.dtype != torch.bfloat16 or parameter.ndim != 3:
-                    raise ValueError('Projection stream requires full BF16 expert parameters')
-                key = (layer, projection)
-                self.parameters[key] = parameter
-                size = parameter.numel() * parameter.element_size()
-                self.records.append(dict(layer=layer, projection=projection, bytes=size))
-                shapes[name + '_proj'] = list(parameter.shape)
-                checksums[name] = digest(parameter)
-            layers[layer] = dict(shapes=shapes, projection_sha256=checksums)
-        self.slot_bytes = max(row['bytes'] for row in self.records)
-        if self.slot_bytes > 384 * 2**20:
-            raise ValueError('Projection exceeds the frozen 384 MiB transfer slot')
-        self.index = dict(transport=PROTOCOL, version=version, nonce=self.nonce,
-                          socket=self.socket_path, slot=self.slot_path, slot_bytes=self.slot_bytes,
-                          dtype='BF16', layers=layers, transfer_budget_bytes=2**30)
+        with publication_span('projection_owner_setup', version=version):
+            for wrapper in sorted(wrappers, key=lambda w: int(w.layer_idx)):
+                backend = getattr(wrapper, 'wrapper', wrapper)
+                if getattr(backend, '_bf16_compute_retired', False):
+                    raise RuntimeError('Cannot export projection stream while BF16 compute copy is retired')
+                layer = str(wrapper.layer_idx)
+                shapes, checksums = {}, {}
+                for projection, name in enumerate(NAMES):
+                    parameter = getattr(backend, name + '_proj_buf')
+                    if getattr(parameter, '_ktrl_bf16_compute_retired', False) or parameter.numel() == 0:
+                        raise RuntimeError('Cannot export retired or zero-storage BF16 expert parameter')
+                    if parameter.dtype != torch.bfloat16 or parameter.ndim != 3:
+                        raise ValueError('Projection stream requires full BF16 expert parameters')
+                    key = (layer, projection)
+                    self.parameters[key] = parameter
+                    size = parameter.numel() * parameter.element_size()
+                    self.records.append(dict(layer=layer, projection=projection, bytes=size))
+                    shapes[name + '_proj'] = list(parameter.shape)
+                layers[layer] = dict(shapes=shapes, projection_sha256=checksums)
+
+        def measured_digest(key, parameter):
+            layer_key, projection_key = key
+            with publication_span('producer_projection_sha256', version=version,
+                                  layer=layer_key, projection=projection_key,
+                                  bytes=parameter.numel()*parameter.element_size()):
+                return digest(parameter)
+
+        with publication_span('producer_hash_total', version=version, workers=hash_workers):
+            checksums = projection_digests(self.parameters.items(), measured_digest, hash_workers, with_key=True)
+        with publication_span('projection_owner_setup', version=version):
+            for (layer, projection), checksum in checksums.items():
+                layers[layer]['projection_sha256'][NAMES[projection]] = checksum
+            self.slot_bytes = max(row['bytes'] for row in self.records)
+            if self.slot_bytes > 384 * 2**20:
+                raise ValueError('Projection exceeds the frozen 384 MiB transfer slot')
+            self.total_shm_bytes = self.slot_count * self.slot_bytes
+        self.index = dict(
+            transport=PROTOCOL,
+            version=version,
+            nonce=self.nonce,
+            socket=self.socket_path,
+            slot=self.slot_path,
+            slot_bytes=self.slot_bytes,
+            dtype='BF16',
+            layers=layers,
+            transfer_budget_bytes=(2**30 if self.slot_count == 1 else self.total_shm_bytes),
+        )
+        self.index['producer_hash_workers'] = hash_workers
+        if self.slot_count > 1:
+            self.index['slot_count'] = self.slot_count
+            self.index['consumer_hash_workers'] = self.consumer_hash_workers
         self.done, self.error = threading.Event(), None
         self.cancelled = False
         self._cancel_event = threading.Event()
@@ -83,7 +144,7 @@ class ProjectionServer:
             self.listener.settimeout(0.5)
             fd = os.open(self.slot_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             try:
-                os.ftruncate(fd, self.slot_bytes)
+                os.ftruncate(fd, self.total_shm_bytes)
             finally:
                 os.close(fd)
         except BaseException:
@@ -116,6 +177,90 @@ class ProjectionServer:
                     return None
                 raise
 
+    def _serve_single_slot(self, stream, target):
+        hello = receive(stream)
+        if hello != dict(op='hello', version=self.version, nonce=self.nonce):
+            raise RuntimeError('Projection version/nonce mismatch')
+        send(stream, dict(op='hello', version=self.version))
+        for sequence, row in enumerate(self.records):
+            if self._cancel_event.is_set():
+                self.cancelled = True
+                return
+            with publication_span('producer_request_wait', version=self.version, sequence=sequence):
+                request = receive(stream)
+            expected = dict(op='get', sequence=sequence, **row)
+            if request != expected:
+                raise RuntimeError(f'Projection request order/shape mismatch: {request}')
+            parameter = self.parameters[(row['layer'], row['projection'])]
+            with publication_span('producer_projection_copy', version=self.version,
+                                  sequence=sequence, layer=row['layer'],
+                                  projection=row['projection'], bytes=row['bytes']):
+                target[:parameter.numel()].copy_(parameter.detach().reshape(-1))
+            send(stream, dict(op='ready', sequence=sequence, bytes=row['bytes']))
+            with publication_span('producer_ack_wait', version=self.version, sequence=sequence):
+                response = receive(stream)
+            if response != dict(op='ack', sequence=sequence):
+                raise RuntimeError('Projection consumer did not acknowledge this slot generation')
+        if receive(stream) != dict(op='commit', version=self.version):
+            raise RuntimeError('Incomplete projection version commit')
+        send(stream, dict(op='committed', version=self.version))
+
+    def _serve_multi_slot(self, stream, target):
+        hello = receive(stream)
+        if hello != dict(op='hello', version=self.version, nonce=self.nonce):
+            raise RuntimeError('Projection version/nonce mismatch')
+        send(stream, dict(op='hello', version=self.version, slot_count=self.slot_count))
+        inflight = {}  # sequence -> owned slot index; prevents producer reuse before ACK
+        expected_fill = 0
+        acked = set()
+        slot_elems = self.slot_bytes // 2
+        total = len(self.records)
+        while True:
+            if self._cancel_event.is_set():
+                self.cancelled = True
+                return
+            with publication_span('producer_request_wait', version=self.version, sequence=expected_fill):
+                request = receive(stream)
+            op = request.get('op')
+            if op == 'fill':
+                if expected_fill >= total:
+                    raise RuntimeError('Projection fill request after all records sent')
+                row = self.records[expected_fill]
+                slot = request.get('slot')
+                if type(slot) is not int or not 0 <= slot < self.slot_count:
+                    raise RuntimeError(f'Invalid projection slot index: {slot!r}')
+                if slot in inflight.values():
+                    raise RuntimeError(f'Projection slot {slot} still owned by un-ACKed transfer')
+                expected = dict(op='fill', sequence=expected_fill, slot=slot, **row)
+                if request != expected:
+                    raise RuntimeError(f'Projection fill order/shape mismatch: {request}')
+                parameter = self.parameters[(row['layer'], row['projection'])]
+                base = slot * slot_elems
+                with publication_span('producer_projection_copy', version=self.version,
+                                      sequence=expected_fill, layer=row['layer'],
+                                      projection=row['projection'], slot=slot, bytes=row['bytes']):
+                    target[base:base + parameter.numel()].copy_(parameter.detach().reshape(-1))
+                inflight[expected_fill] = slot
+                send(stream, dict(op='ready', sequence=expected_fill, slot=slot, bytes=row['bytes']))
+                expected_fill += 1
+            elif op == 'ack':
+                seq = request.get('sequence')
+                slot = request.get('slot')
+                if seq not in inflight or inflight[seq] != slot or request != dict(op='ack', sequence=seq, slot=slot):
+                    raise RuntimeError(f'Invalid or duplicate projection ACK: {request}')
+                del inflight[seq]
+                acked.add(seq)
+                send(stream, dict(op='acked', sequence=seq, slot=slot))
+            elif op == 'commit':
+                if request != dict(op='commit', version=self.version):
+                    raise RuntimeError(f'Invalid projection commit request: {request}')
+                if expected_fill != total or inflight or len(acked) != total:
+                    raise RuntimeError('Incomplete multi-slot projection commit')
+                send(stream, dict(op='committed', version=self.version))
+                return
+            else:
+                raise RuntimeError(f'Unsupported multi-slot projection op: {request}')
+
     def _serve(self):
         try:
             connection = self._accept_with_cancel(timeout=1800.0)
@@ -135,29 +280,13 @@ class ProjectionServer:
                 if uid != os.getuid():
                     raise PermissionError('Projection consumer UID mismatch')
                 with connection.makefile('rwb') as stream, open(self.slot_path, 'r+b', buffering=0) as file:
-                    with mmap.mmap(file.fileno(), self.slot_bytes, access=mmap.ACCESS_WRITE) as mapping:
+                    with mmap.mmap(file.fileno(), self.total_shm_bytes, access=mmap.ACCESS_WRITE) as mapping:
                         target = torch.frombuffer(mapping, dtype=torch.bfloat16)
                         try:
-                            hello = receive(stream)
-                            if hello != dict(op='hello', version=self.version, nonce=self.nonce):
-                                raise RuntimeError('Projection version/nonce mismatch')
-                            send(stream, dict(op='hello', version=self.version))
-                            for sequence, row in enumerate(self.records):
-                                if self._cancel_event.is_set():
-                                    self.cancelled = True
-                                    return
-                                request = receive(stream)
-                                expected = dict(op='get', sequence=sequence, **row)
-                                if request != expected:
-                                    raise RuntimeError(f'Projection request order/shape mismatch: {request}')
-                                parameter = self.parameters[(row['layer'], row['projection'])]
-                                target[:parameter.numel()].copy_(parameter.detach().reshape(-1))
-                                send(stream, dict(op='ready', sequence=sequence, bytes=row['bytes']))
-                                if receive(stream) != dict(op='ack', sequence=sequence):
-                                    raise RuntimeError('Projection consumer did not acknowledge this slot generation')
-                            if receive(stream) != dict(op='commit', version=self.version):
-                                raise RuntimeError('Incomplete projection version commit')
-                            send(stream, dict(op='committed', version=self.version))
+                            if self.slot_count == 1:
+                                self._serve_single_slot(stream, target)
+                            else:
+                                self._serve_multi_slot(stream, target)
                         finally:
                             del target
         except BaseException as exc:
@@ -238,77 +367,242 @@ class ProjectionServer:
 class ProjectionReceiver:
     def __init__(self, index):
         self.index = index
+        self._closed = False
+        self.executor = None
+        self._abort_event = threading.Event()
         nonce = index['nonce']
+        slot_count = index.get('slot_count', 1)
+        if type(slot_count) is not int or not 1 <= slot_count <= 4:
+            raise ValueError('Invalid projection slot_count')
         if (index['transport'] != PROTOCOL or len(nonce) != 32
                 or any(c not in '0123456789abcdef' for c in nonce)
                 or index['socket'] != '/tmp/ktrl-' + nonce + '.sock'
                 or index['slot'] != '/dev/shm/ktrl-' + nonce
                 or not 0 < index['slot_bytes'] <= 384 * 2**20):
             raise ValueError('Invalid projection stream descriptor')
+        self.slot_count = slot_count
+        self.slot_bytes = index['slot_bytes']
         self.connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.connection.settimeout(1800)
         self.connection.connect(index['socket'])
         self.stream = self.connection.makefile('rwb')
         send(self.stream, dict(op='hello', version=index['version'], nonce=nonce))
-        if receive(self.stream) != dict(op='hello', version=index['version']):
+        hello = receive(self.stream)
+        expected_hello = dict(op='hello', version=index['version'])
+        if self.slot_count > 1:
+            expected_hello['slot_count'] = self.slot_count
+        if hello != expected_hello:
+            self.stream.close()
+            self.connection.close()
             raise RuntimeError('Projection producer version mismatch')
         self.fd = os.open(index['slot'], os.O_RDONLY | os.O_NOFOLLOW)
         stat = os.fstat(self.fd)
-        if stat.st_uid != os.getuid() or stat.st_size != index['slot_bytes']:
+        expected_size = self.slot_count * self.slot_bytes
+        if stat.st_uid != os.getuid() or stat.st_size != expected_size:
+            os.close(self.fd)
+            self.stream.close()
+            self.connection.close()
             raise ValueError('Projection shared slot owner or capacity mismatch')
         self.mapping = mmap.mmap(self.fd, stat.st_size, access=mmap.ACCESS_READ)
         self.sequence, self.pending = 0, False
+        self.active_slot = None
+        if self.slot_count > 1:
+            raw_cw = os.environ.get('KTRL_PUBLICATION_CONSUMER_HASH_WORKERS')
+            cw = int(raw_cw) if raw_cw is not None else index.get('consumer_hash_workers', self.slot_count)
+            if not 1 <= cw <= self.slot_count:
+                self.close()
+                raise ValueError('Invalid consumer hash workers for multi-slot stream')
+            self.consumer_hash_workers = cw
+            self.records = []
+            for layer_key in sorted(index['layers'].keys(), key=int):
+                meta = index['layers'][layer_key]
+                for proj_idx, name in enumerate(NAMES):
+                    shape = meta['shapes'][name + '_proj']
+                    size = 2
+                    for dim in shape:
+                        size *= dim
+                    self.records.append(dict(
+                        layer=str(layer_key),
+                        projection=proj_idx,
+                        name=name,
+                        shape=shape,
+                        bytes=size,
+                        expected_sha=meta['projection_sha256'][name],
+                    ))
+            self.free_slots = deque(range(self.slot_count))
+            self.pending_futures = {}
+            self.next_fill = 0
+            # Capture receiver-level context (outside any per-layer span) so prefetched
+            # hashing spans for later layers never attach to an earlier layer's span.
+            self._hash_ctx = contextvars.copy_context()
+            self.executor = ThreadPoolExecutor(
+                max_workers=self.consumer_hash_workers,
+                thread_name_prefix='ktrl-consumer-hash',
+            )
+
+    def _hash_slot(self, slot, size, layer, projection, sequence):
+        if self._abort_event.is_set():
+            return None
+        start = slot * self.slot_bytes
+        with publication_span('consumer_projection_sha256', version=self.index['version'],
+                              layer=layer, projection=projection, sequence=sequence,
+                              slot=slot, bytes=size):
+            root_view = memoryview(self.mapping)
+            view = None
+            try:
+                view = root_view[start:start + size]
+                return hashlib.sha256(view).hexdigest()
+            finally:
+                if view is not None:
+                    view.release()
+                root_view.release()
+
+    def _prime(self):
+        while self.free_slots and self.next_fill < len(self.records):
+            slot = self.free_slots.popleft()
+            rec = self.records[self.next_fill]
+            send(self.stream, dict(
+                op='fill',
+                sequence=self.next_fill,
+                slot=slot,
+                layer=rec['layer'],
+                projection=rec['projection'],
+                bytes=rec['bytes'],
+            ))
+            with publication_span('consumer_projection_ready_wait', version=self.index['version'],
+                                  sequence=self.next_fill, layer=rec['layer'],
+                                  projection=rec['projection'], slot=slot):
+                ready = receive(self.stream)
+            if ready != dict(op='ready', sequence=self.next_fill, slot=slot, bytes=rec['bytes']):
+                raise RuntimeError('Projection slot generation mismatch')
+            ctx = self._hash_ctx.copy()
+            future = self.executor.submit(
+                ctx.run,
+                self._hash_slot,
+                slot,
+                rec['bytes'],
+                rec['layer'],
+                rec['projection'],
+                self.next_fill,
+            )
+            self.pending_futures[self.next_fill] = (slot, rec, future)
+            self.next_fill += 1
 
     def get(self, layer, projection):
         if self.pending:
             raise RuntimeError('Previous projection still owns the transfer ticket')
-        name = NAMES[projection]
-        metadata = self.index['layers'][str(layer)]
-        shape = metadata['shapes'][name + '_proj']
-        size = 2
-        for dim in shape: size *= dim
-        send(self.stream, dict(op='get', sequence=self.sequence, layer=str(layer),
-                               projection=projection, bytes=size))
-        if receive(self.stream) != dict(op='ready', sequence=self.sequence, bytes=size):
-            raise RuntimeError('Projection slot generation mismatch')
-        tensor = torch.frombuffer(self.mapping, dtype=torch.bfloat16, count=size//2).view(shape)
-        if digest(tensor) != metadata['projection_sha256'][name]:
+        if self.slot_count == 1:
+            name = NAMES[projection]
+            metadata = self.index['layers'][str(layer)]
+            shape = metadata['shapes'][name + '_proj']
+            size = 2
+            for dim in shape: size *= dim
+            send(self.stream, dict(op='get', sequence=self.sequence, layer=str(layer),
+                                   projection=projection, bytes=size))
+            with publication_span('consumer_projection_ready_wait', version=self.index['version'],
+                                  sequence=self.sequence, layer=layer, projection=projection):
+                ready = receive(self.stream)
+            if ready != dict(op='ready', sequence=self.sequence, bytes=size):
+                raise RuntimeError('Projection slot generation mismatch')
+            tensor = torch.frombuffer(self.mapping, dtype=torch.bfloat16, count=size//2).view(shape)
+            with publication_span('consumer_projection_sha256', version=self.index['version'],
+                                  layer=layer, projection=projection, sequence=self.sequence, bytes=size):
+                actual_digest = digest(tensor)
+            if actual_digest != metadata['projection_sha256'][name]:
+                raise RuntimeError('Projection content SHA256 mismatch')
+            self.pending = True
+            return tensor
+
+        self._prime()
+        if self.sequence not in self.pending_futures:
+            raise RuntimeError(f'Missing pipelined projection sequence {self.sequence}')
+        slot, rec, future = self.pending_futures.pop(self.sequence)
+        if (str(layer), projection) != (rec['layer'], rec['projection']):
+            raise RuntimeError('Projection request order mismatch')
+        with publication_span('consumer_hash_result_wait', version=self.index['version'],
+                              sequence=self.sequence, layer=rec['layer'],
+                              projection=rec['projection'], slot=slot):
+            actual_digest = future.result()
+        if actual_digest != rec['expected_sha']:
+            self._shutdown_executor()
             raise RuntimeError('Projection content SHA256 mismatch')
+        tensor = torch.frombuffer(
+            self.mapping,
+            dtype=torch.bfloat16,
+            count=rec['bytes'] // 2,
+            offset=slot * self.slot_bytes,
+        ).view(rec['shape'])
+        self.active_slot = slot
         self.pending = True
         return tensor
 
     def ack(self):
         if not self.pending:
             raise RuntimeError('No projection ticket is in flight')
-        send(self.stream, dict(op='ack', sequence=self.sequence))
-        self.sequence += 1
+        if self.slot_count == 1:
+            send(self.stream, dict(op='ack', sequence=self.sequence))
+            self.sequence += 1
+            self.pending = False
+            return
+        slot = self.active_slot
+        send(self.stream, dict(op='ack', sequence=self.sequence, slot=slot))
+        if receive(self.stream) != dict(op='acked', sequence=self.sequence, slot=slot):
+            raise RuntimeError('Projection producer rejected slot ACK')
+        self.free_slots.append(slot)
+        self.active_slot = None
         self.pending = False
+        self.sequence += 1
+        self._prime()
+
+    def _shutdown_executor(self):
+        self._abort_event.set()
+        if self.executor is not None:
+            if hasattr(self, 'pending_futures'):
+                for _, _, future in self.pending_futures.values():
+                    future.cancel()
+                self.pending_futures.clear()
+            self.executor.shutdown(wait=True, cancel_futures=True)
+            self.executor = None
 
     def finish(self):
         if self.pending or self.sequence != 3 * len(self.index['layers']):
             raise RuntimeError('Cannot commit an incomplete projection version')
+        if self.slot_count > 1 and getattr(self, 'pending_futures', None):
+            raise RuntimeError('Unconsumed futures remain at commit')
         send(self.stream, dict(op='commit', version=self.index['version']))
         if receive(self.stream) != dict(op='committed', version=self.index['version']):
             raise RuntimeError('Projection producer rejected commit')
         self.close()
 
     def close(self):
-        self.stream.close()
-        self.connection.close()
-        self.mapping.close()
-        os.close(self.fd)
+        if self._closed:
+            return
+        self._closed = True
+        self._shutdown_executor()
+        for resource, closer in (
+            (getattr(self, 'stream', None), lambda x: x.close()),
+            (getattr(self, 'connection', None), lambda x: x.close()),
+            (getattr(self, 'mapping', None), lambda x: x.close()),
+            (getattr(self, 'fd', None), lambda x: os.close(x)),
+        ):
+            if resource is not None:
+                try:
+                    closer(resource)
+                except OSError:
+                    pass
 
 
 _SERVERS = {}
 
 
-def export_projection_index(wrappers, checkpoint, version):
+@profiled('projection_index_export')
+def export_projection_index(wrappers, checkpoint, version, *, producer_hash_workers=None):
     checkpoint = Path(checkpoint)
     checkpoint.mkdir(parents=True, exist_ok=True)
     key = str(checkpoint.resolve())
     if key in _SERVERS:
         raise RuntimeError('Projection version already has an owner')
-    server = ProjectionServer(wrappers, version, checkpoint)
+    server = ProjectionServer(wrappers, version, checkpoint, producer_hash_workers=producer_hash_workers)
     _SERVERS[key] = server
     target = checkpoint/'kt_full_experts.index.json'
     temporary = target.with_suffix('.tmp')
@@ -333,6 +627,7 @@ def export_projection_index(wrappers, checkpoint, version):
     return server.index
 
 
+@profiled('projection_owner_wait')
 def wait_projection_export(checkpoint, timeout=1800):
     key = str(Path(checkpoint).resolve())
     server = _SERVERS.pop(key, None)
@@ -359,10 +654,10 @@ def get_projection_server_nonce(checkpoint):
     return server.nonce if server is not None else None
 
 
+@profiled('native_projection_layer')
 def load_native_projection_layer(wrapper, mapping, receiver, output):
     """Borrow each shared projection, pack it, then acknowledge its storage ticket."""
     import kt_kernel
-    import torch.nn.functional as F
     index = receiver.index
     layer = str(wrapper.layer_idx)
     metadata = index['layers'][layer]
@@ -379,7 +674,8 @@ def load_native_projection_layer(wrapper, mapping, receiver, output):
     config.max_len = wrapper.chunked_prefill_size
     wrapper._stream_mapping = mapping
     config.physical_to_logical_map = mapping.data_ptr()
-    native = ext.moe.AMXBF16_MOE(config)
+    with publication_span('consumer_native_owner_create', version=index['version'], layer=layer):
+        native = ext.moe.AMXBF16_MOE(config)
     topk = wrapper.num_experts_per_tok
     selected = torch.linspace(0,wrapper.num_experts-1,topk,dtype=torch.float64).long()
     probes = {}
@@ -389,10 +685,14 @@ def load_native_projection_layer(wrapper, mapping, receiver, output):
                     if name=='down' else [wrapper.num_experts,wrapper.moe_intermediate_size,wrapper.hidden_size])
         if list(tensor.shape) != expected:
             raise ValueError('Projection shape differs from the destination native config')
-        native.stream_bf16_projection(projection,tensor.data_ptr(),tensor.numel()*2)
+        with publication_span('consumer_native_projection_call', version=index['version'],
+                              layer=layer, projection=projection, bytes=tensor.numel()*2):
+            native.stream_bf16_projection(projection,tensor.data_ptr(),tensor.numel()*2)
         # Bounded selected-expert copies allow the same per-layer numerical proof
         # as the disk publisher without retaining the whole raw layer.
-        probes[name] = tensor[selected]
+        with publication_span('consumer_reference_sample_copy', version=index['version'],
+                              layer=layer, projection=projection):
+            probes[name] = tensor[selected]
         if layer=='0' and name=='gate':
             position=min(294948,tensor.numel()-1)
             sample=dict(layer=0,expert=0,flat_index=position,value=tensor.reshape(-1)[position].item(),
@@ -400,8 +700,17 @@ def load_native_projection_layer(wrapper, mapping, receiver, output):
             (Path(output)/'cpu-source-sample.json').write_text(json.dumps(sample))
         del tensor
         receiver.ack()
-    native.commit_bf16_stream()
+    with publication_span('consumer_native_commit_call', version=index['version'], layer=layer):
+        native.commit_bf16_stream()
     wrapper.moe = native
+    return _verify_streamed_layer(native, wrapper, probes, selected, metadata, output, index)
+
+
+@profiled('expert_layer_reference_verify')
+def _verify_streamed_layer(native, wrapper, probes, selected, metadata, output, index):
+    import torch.nn.functional as F
+    topk = wrapper.num_experts_per_tok
+    layer = str(wrapper.layer_idx)
     ids=selected.reshape(1,-1).contiguous()
     routes=torch.full((1,topk),1/topk,dtype=torch.float32)
     x=(torch.sin(torch.arange(wrapper.hidden_size,dtype=torch.float32))*.01).bfloat16().reshape(1,-1)

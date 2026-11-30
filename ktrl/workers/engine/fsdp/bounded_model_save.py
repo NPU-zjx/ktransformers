@@ -10,11 +10,15 @@ import uuid
 import torch
 import torch.distributed as dist
 
+from ktrl.weights.publication_sync import BoundedSync
+from ktrl.weights.publication_trace import publication_span, profiled
+
 DTYPES = {torch.float32:'F32', torch.float16:'F16', torch.bfloat16:'BF16',
           torch.int64:'I64', torch.int32:'I32', torch.int16:'I16', torch.int8:'I8',
           torch.uint8:'U8', torch.bool:'BOOL', torch.float64:'F64'}
 
 
+@profiled('writer_error_broadcast')
 def _root_error(error):
     row = [error]
     dist.broadcast_object_list(row, src=0)
@@ -32,6 +36,7 @@ def _write_all(fd, data, offset):
         view = view[written:]
 
 
+@profiled('bounded_model_save')
 def save_bounded_model(model, output, *, rank_chunk_bytes=16*2**20, reclaim=True, wire_bf16=False):
     """Save FSDP2 Shard(0)/Replicate tensors without constructing a full state copy.
 
@@ -43,6 +48,12 @@ def save_bounded_model(model, output, *, rank_chunk_bytes=16*2**20, reclaim=True
     """
     if type(rank_chunk_bytes) is not int or not 0 < rank_chunk_bytes <= 16*2**20:
         raise ValueError('Rank model-save chunk must be positive and at most 16 MiB')
+    sync_bytes = int(os.environ.get('KTRL_PUBLICATION_SYNC_BYTES', '0'))
+    if not 0 <= sync_bytes <= 256*2**20:
+        raise ValueError('Publication sync threshold must be between 0 and 256 MiB')
+    reuse_staging = os.environ.get('KTRL_PUBLICATION_REUSE_STAGING', '0')
+    if reuse_staging not in ('0', '1'):
+        raise ValueError('Publication staging flag must be 0 or 1')
     for layer in getattr(model, '_kt_wrappers', ()):
         backend = getattr(layer, 'wrapper', None)
         if backend is not None and getattr(backend, '_bf16_compute_retired', False):
@@ -87,7 +98,7 @@ def save_bounded_model(model, output, *, rank_chunk_bytes=16*2**20, reclaim=True
     encoded = json.dumps(metadata,separators=(',',':')).encode()
     encoded += b' '*((-len(encoded))%8)
     data_start = 8+len(encoded)
-    fd, error, temporary = None, None, None
+    fd, error, temporary, syncer, staging = None, None, None, None, None
     if rank==0:
         try:
             output.mkdir(parents=True,exist_ok=True)
@@ -95,7 +106,16 @@ def save_bounded_model(model, output, *, rank_chunk_bytes=16*2**20, reclaim=True
             fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
             _write_all(fd,struct.pack('<Q',len(encoded))+encoded,0)
             os.ftruncate(fd,data_start+offset)
-        except BaseException as exc:error=repr(exc)
+            if sync_bytes:
+                syncer = BoundedSync(fd, sync_bytes, reclaim=reclaim)
+                syncer.record_write(0, data_start)
+        except BaseException as exc:
+            error=repr(exc)
+            if fd is not None:
+                os.close(fd)
+                fd=None
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
     _root_error(error)
     written_bytes, operations = 0, 0
     try:
@@ -119,7 +139,8 @@ def save_bounded_model(model, output, *, rank_chunk_bytes=16*2**20, reclaim=True
                     valid=max(0,min(capacity,local.numel()-begin))
                     if valid:send[:valid].copy_(local[begin:begin+valid])
                     gathered=[torch.empty_like(send) for _ in range(world)] if rank==0 else None
-                    dist.gather(send,gather_list=gathered,dst=0)
+                    with publication_span('writer_gather', bytes=capacity*itemsize, source_mode=mode):
+                        dist.gather(send,gather_list=gathered,dst=0)
                 else:
                     gathered=[local[begin:begin+capacity]] if rank==0 else None
                 error=None
@@ -131,15 +152,29 @@ def save_bounded_model(model, output, *, rank_chunk_bytes=16*2**20, reclaim=True
                             if not count:continue
                             part=buffer[:count]
                             if part.device.type=='cuda' or part.dtype!=wire_dtype:
-                                cpu=torch.empty(count,dtype=wire_dtype,device='cpu',pin_memory=part.device.type=='cuda')
-                                cpu.copy_(part,non_blocking=False)
+                                pinned = part.device.type == 'cuda'
+                                if reuse_staging == '1':
+                                    if staging is None or staging.is_pinned() != pinned:
+                                        staging = torch.empty(rank_chunk_bytes,dtype=torch.uint8,device='cpu',pin_memory=pinned)
+                                    cpu=staging[:count*itemsize].view(wire_dtype)
+                                else:
+                                    cpu=torch.empty(count,dtype=wire_dtype,device='cpu',pin_memory=pinned)
+                                with publication_span('writer_to_cpu', bytes=count*itemsize):
+                                    cpu.copy_(part,non_blocking=False)
                             else:cpu=part
                             file_offset=data_start+metadata[name]['data_offsets'][0]+logical*itemsize
-                            _write_all(fd,cpu.view(torch.uint8).numpy(),file_offset)
+                            with publication_span('writer_pwrite', offset=file_offset, bytes=count*itemsize):
+                                _write_all(fd,cpu.view(torch.uint8).numpy(),file_offset)
                             # Only this run's newly created fd/range; no historical cache eviction.
-                            os.fdatasync(fd)
-                            if reclaim:
-                                os.posix_fadvise(fd,file_offset,count*itemsize,os.POSIX_FADV_DONTNEED)
+                            if syncer is not None:
+                                syncer.record_write(file_offset, count*itemsize)
+                                syncer.maybe_sync()
+                            else:
+                                with publication_span('writer_fdatasync_legacy'):
+                                    os.fdatasync(fd)
+                                if reclaim:
+                                    with publication_span('writer_fadvise_legacy', offset=file_offset, bytes=count*itemsize):
+                                        os.posix_fadvise(fd,file_offset,count*itemsize,os.POSIX_FADV_DONTNEED)
                             written_bytes+=count*itemsize
                             operations+=1
                             del cpu,part
@@ -150,7 +185,11 @@ def save_bounded_model(model, output, *, rank_chunk_bytes=16*2**20, reclaim=True
         error=None
         if rank==0:
             try:
-                os.fsync(fd)
+                if syncer is not None:
+                    syncer.finish(data_start+offset)
+                else:
+                    with publication_span('writer_final_fsync', bytes=data_start+offset):
+                        os.fsync(fd)
                 os.close(fd);fd=None
                 if (output/'model.safetensors').exists():
                     raise ValueError('Refuse to replace an existing published model')
@@ -162,7 +201,11 @@ def save_bounded_model(model, output, *, rank_chunk_bytes=16*2**20, reclaim=True
         _root_error(error)
     finally:
         if fd is not None:os.close(fd)
+        if rank==0 and temporary is not None:
+            temporary.unlink(missing_ok=True)
     return dict(bytes=written_bytes,write_operations=operations,seconds=time.monotonic()-started,
                 rank_chunk_bytes=rank_chunk_bytes,reclaim_new_ranges=reclaim,
                 wire_bf16_parameters=wire_bf16,
+                sync_policy=syncer.stats() if syncer is not None else dict(mode='legacy'),
+                reused_staging=reuse_staging=='1',
                 scope='model-only nonexpert tensors; no optimizer/scheduler persistence')

@@ -3,14 +3,18 @@ import hashlib
 import json
 from pathlib import Path
 
+from .publication_trace import publication_span, profiled
+
 
 def sha256(path):
     h=hashlib.sha256()
-    with Path(path).open('rb') as handle:
-        for block in iter(lambda:handle.read(8*1024*1024),b''):h.update(block)
+    with publication_span('publication_file_sha256', path=str(path)):
+        with Path(path).open('rb') as handle:
+            for block in iter(lambda:handle.read(8*1024*1024),b''):h.update(block)
     return h.hexdigest()
 
 
+@profiled('publication_manifest_build')
 def build_manifest(path):
     path=Path(path)
     index=json.loads((path/'kt_full_experts.index.json').read_text())
@@ -30,6 +34,7 @@ def build_manifest(path):
     return hashlib.sha256(raw).hexdigest()
 
 
+@profiled('publication_manifest_validate')
 def validate_manifest(path,verify_content=True):
     path=Path(path)
     raw=(path/'publication-manifest.json').read_bytes()

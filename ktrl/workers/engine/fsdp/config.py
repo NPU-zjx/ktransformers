@@ -1,13 +1,14 @@
 """Resolve the HF/FSDP2 actor's planned GPU shards and KT CPU expert owner."""
 
 from ktrl.configs.fields import fields, integer, require
+from ktrl.weights.publication_hash import resolve_hash_workers, validate_workers
 
 
 def plan_actor(config, placement):
     label = "actor_rollout_ref.actor"
     fields(config, label, (
         "strategy", "world_size", "training_scope", "kt_num_gpu_experts",
-        "kt_num_threads", "kt_threadpool_count", "nonexpert_parameter_dtype", "reduce_dtype", "gradient_accumulation_dtype", "learning_rate", "ppo_mini_batch_size", "ppo_epochs", "shuffle", "data_loader_seed", "offload_gpu_state_during_rollout", "retire_cpu_gradients_during_rollout", "parking_slab_mib", "exclusive_cpu_packed_weights", "stream_cpu_expert_publication", "reclaim_actor_packed_pages", "retire_actor_bf16_compute_copy", "bf16_restore_threads",
+        "kt_num_threads", "kt_threadpool_count", "nonexpert_parameter_dtype", "reduce_dtype", "gradient_accumulation_dtype", "learning_rate", "ppo_mini_batch_size", "ppo_epochs", "shuffle", "data_loader_seed", "offload_gpu_state_during_rollout", "retire_cpu_gradients_during_rollout", "parking_slab_mib", "exclusive_cpu_packed_weights", "stream_cpu_expert_publication", "reclaim_actor_packed_pages", "retire_actor_bf16_compute_copy", "bf16_restore_threads", "publication",
     ))
     strategy = require(config.get("strategy", "fsdp2"), f"{label}.strategy", ("fsdp2",))
     scope = require(config.get("training_scope", "full"), f"{label}.training_scope", ("full",))
@@ -54,8 +55,14 @@ def plan_actor(config, placement):
     )
     if "bf16_restore_threads" in config and config["bf16_restore_threads"] is None:
         raise ValueError(f"{label}.bf16_restore_threads must be a positive integer when specified")
+    publication = fields(config.get("publication", {}), f"{label}.publication", ("producer_hash_workers",))
+    configured_workers = validate_workers(publication.get("producer_hash_workers", 1))
+    hash_workers, hash_source = resolve_hash_workers(configured_workers)
+    if hash_source != "environment":
+        hash_source = "yaml" if "producer_hash_workers" in publication else "default"
     kt_num_threads = integer(config.get("kt_num_threads", 48), f"{label}.kt_num_threads")
     return {
+        "publication": {"producer_hash_workers": hash_workers, "producer_hash_workers_source": hash_source},
         "reclaim_actor_packed_pages": reclaim_packed,
         "retire_actor_bf16_compute_copy": retire_bf16,
         "bf16_restore_threads": bf16_restore_threads if bf16_restore_threads is not None else kt_num_threads,
