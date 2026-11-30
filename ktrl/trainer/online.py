@@ -1,13 +1,18 @@
 """Shared online stage evidence; execution delegates to the guarded native runner."""
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
 
 def save(path, value):
-    tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2))
+    tmp = path.with_name(path.name + '.tmp')
+    payload = json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2)
+    with tmp.open('w', encoding='utf-8') as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
     tmp.replace(path)
 
 

@@ -22,16 +22,30 @@ from ktrl.trainer.grpo import policy_loss_sum, select_old_logp, token_tis_weight
 from ktrl.trainer.gradient_audit import watch_loss_scale, gradient_snapshot, verify_clip
 from ktrl.trainer.master_adamw import MasterAdamW
 from . import checkpoint_context
-from .cpu_residency import transition_gradients
+from .cpu_residency import (
+    transition_bf16_compute,
+    transition_gradients,
+    transition_packed_weights,
+    verify_packed_weight_allocator,
+)
 from .bounded_model_save import save_bounded_model
-from ktrl.weights.projection_stream import export_projection_index, wait_projection_export
+from ktrl.weights.projection_stream import (
+    cancel_projection_export,
+    export_projection_index,
+    get_projection_server_nonce,
+    wait_projection_export,
+)
 from .gradient_accumulation import BF16AccumulationTrainerMixin
 from .residency import GPUStateParking, release_cuda_gradients, release_unused_router_weights
 
 
 def save(path, data):
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(data, indent=2, allow_nan=False))
+    temp = path.with_name(path.name + ".tmp")
+    payload = json.dumps(data, indent=2, allow_nan=False)
+    with temp.open("w", encoding="utf-8") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
     temp.replace(path)
 
 
@@ -131,6 +145,7 @@ class Evidence(TrainerCallback):
         self.samples = []
         self.probe_before = None
         self.resident_rounds = None
+        self._last_released_step = start_step
 
     def event(self, phase, **fields):
         item = dict(phase=phase, rank=self.rank, time_unix_ns=time.time_ns(),
@@ -270,6 +285,127 @@ class Evidence(TrainerCallback):
         save(self.out / f"update-rank{self.rank}.json",records)
         self.event("optimizer_return")
 
+    def _handle_post_publication_release(self, model, trainer):
+        """Wait for versioned post-publication release signal, close ProjectionServer, retire/noop BF16, and ACK."""
+        current_round = self.out.parent
+        run_root = current_round.parent
+        next_round = run_root / f"round-{self.round_index + 1:02d}"
+        release_path = current_round / f"actor-release-compute-v{self.target_step}.json"
+        stop_path = run_root / "actor-stop.json"
+        ready_path = next_round / "actor-ready.json"
+        deadline = time.monotonic() + 21600
+        while not release_path.is_file():
+            if stop_path.is_file():
+                stop_info = json.loads(stop_path.read_text())
+                if stop_info.get("step") != self.round_index:
+                    raise RuntimeError(
+                        f"Controller stop refers to a different Actor step: {stop_info} vs round {self.round_index}"
+                    )
+                if dist.get_rank() == 0 and getattr(self, "projection_checkpoint", None) is not None:
+                    cancel_projection_export(self.projection_checkpoint)
+                self.projection_checkpoint = None
+                dist.barrier()
+                self.event("actor_stopped_before_release", round_step=self.round_index, stop=stop_info)
+                return "stop"
+            if ready_path.is_file():
+                if dist.get_rank() == 0 and getattr(self, "projection_checkpoint", None) is not None:
+                    cancel_projection_export(self.projection_checkpoint)
+                self.projection_checkpoint = None
+                raise RuntimeError(
+                    f"Protocol violation: {ready_path} arrived before post-publication release {release_path}"
+                )
+            if time.monotonic() >= deadline:
+                if dist.get_rank() == 0 and getattr(self, "projection_checkpoint", None) is not None:
+                    cancel_projection_export(self.projection_checkpoint)
+                self.projection_checkpoint = None
+                raise TimeoutError(f"Timed out waiting for post-publication release request {release_path}")
+            time.sleep(0.05)
+
+        req = json.loads(release_path.read_text())
+        all_reqs = [None] * dist.get_world_size()
+        dist.all_gather_object(all_reqs, req)
+        if any(item != req for item in all_reqs):
+            raise RuntimeError(f"Post-publication release request differed across ranks: {all_reqs}")
+
+        expected_action = "retire" if self.plan["actor"]["retire_actor_bf16_compute_copy"] else "noop"
+        if (req.get("round_step") != self.round_index
+                or req.get("actor_step") != self.target_step
+                or req.get("policy_version") != f"v{self.target_step}"
+                or req.get("action") != expected_action
+                or not isinstance(req.get("publication_nonce"), str) or not req["publication_nonce"]
+                or not isinstance(req.get("manifest_sha256"), str) or len(req["manifest_sha256"]) != 64):
+            raise RuntimeError(
+                f"Invalid post-publication release request for round {self.round_index} / v{self.target_step}: {req}"
+            )
+        if self.target_step <= self._last_released_step:
+            raise RuntimeError(
+                f"Duplicate or out-of-order release request for actor_step={self.target_step} "
+                f"(last_released={self._last_released_step})"
+            )
+
+        proj_error = [None]
+        if dist.get_rank() == 0 and getattr(self, "projection_checkpoint", None) is not None:
+            try:
+                expected_nonce = get_projection_server_nonce(self.projection_checkpoint)
+                if expected_nonce is not None and req["publication_nonce"] != expected_nonce:
+                    cancel_projection_export(self.projection_checkpoint)
+                    raise RuntimeError(
+                        f"Publication nonce mismatch: request={req['publication_nonce']!r} vs "
+                        f"server={expected_nonce!r}"
+                    )
+                wait_projection_export(self.projection_checkpoint)
+            except BaseException as exc:
+                cancel_projection_export(getattr(self, "projection_checkpoint", None))
+                proj_error[0] = repr(exc)
+        # Clear on ALL ranks so Round-2 entry never diverges on dist.barrier() across ranks.
+        self.projection_checkpoint = None
+        dist.broadcast_object_list(proj_error, src=0)
+        if proj_error[0] is not None:
+            raise RuntimeError(f"Projection publication close failed before release: {proj_error[0]}")
+        dist.barrier()
+
+        if expected_action == "retire":
+            release_result = transition_bf16_compute(model, trainer.optimizer, resume=False)
+            self.event("cpu_bf16_compute_retired", **release_result)
+        else:
+            dist.barrier()
+            release_result = dict(
+                action="noop",
+                layers=0,
+                retired_storage_bytes=0,
+                restored_storage_bytes=0,
+                post_storage_bytes=None,
+                seconds=0.0,
+            )
+            self.event(
+                "cpu_bf16_compute_release_noop",
+                policy_version=req["policy_version"],
+                publication_nonce=req["publication_nonce"],
+            )
+
+        ack = dict(
+            status="ok",
+            rank=self.rank,
+            pid=os.getpid(),
+            run_id=req.get("run_id"),
+            batch=req.get("batch"),
+            round_step=self.round_index,
+            actor_step=self.target_step,
+            policy_version=f"v{self.target_step}",
+            publication_nonce=req["publication_nonce"],
+            manifest_sha256=req["manifest_sha256"],
+            action=expected_action,
+            retired_layers=int(release_result["layers"]),
+            retired_storage_bytes=int(release_result["retired_storage_bytes"]),
+            post_storage_bytes=release_result["post_storage_bytes"],
+            seconds=float(release_result["seconds"]),
+            time_unix_ns=time.time_ns(),
+        )
+        save(self.out / f"release-compute-ack-v{self.target_step}-rank{self.rank}.json", ack)
+        self._last_released_step = self.target_step
+        dist.barrier()
+        return "released"
+
     def on_step_end(self, args, state, control, model, **kwargs):
         assert self.start_step < state.global_step <= self.target_step
         snapshot = self.out / "optimizer-steps" / f"step-{state.global_step}"
@@ -301,11 +437,8 @@ class Evidence(TrainerCallback):
             trainer._save_checkpoint(model, None)
             finish_round(trainer, self, model, model_only=not full, synchronize=True,
                          checks_complete=checks_complete)
-            if self.round_index == self.resident_rounds:
-                if getattr(self, 'projection_checkpoint', None) is not None:
-                    if dist.get_rank() == 0:
-                        wait_projection_export(self.projection_checkpoint)
-                    dist.barrier()
+            release_outcome = self._handle_post_publication_release(model, trainer)
+            if release_outcome == "stop" or self.round_index == self.resident_rounds:
                 control.should_training_stop = True
                 return control
             self.previous_round = self.out
@@ -317,6 +450,10 @@ class Evidence(TrainerCallback):
                 if stop.is_file():
                     if json.loads(stop.read_text())["step"] != self.round_index:
                         raise RuntimeError("Controller stop refers to a different Actor step")
+                    if dist.get_rank() == 0 and getattr(self, "projection_checkpoint", None) is not None:
+                        cancel_projection_export(self.projection_checkpoint)
+                    self.projection_checkpoint = None
+                    dist.barrier()
                     control.should_training_stop = True
                     return control
                 if time.monotonic() >= deadline:
@@ -332,13 +469,27 @@ class Evidence(TrainerCallback):
             if trainer.rollout_state_parking.parked:
                 restored = trainer.rollout_state_parking.restore()
                 save(next_round/f"actor-restored-rank{self.rank}.json", restored)
+            if self.plan['actor']['retire_actor_bf16_compute_copy']:
+                restored_bf16 = transition_bf16_compute(
+                    model,
+                    trainer.optimizer,
+                    resume=True,
+                    threads=self.plan['actor']['bf16_restore_threads'],
+                )
+                save(next_round / f"actor-bf16-restored-rank{self.rank}.json", restored_bf16)
+                self.event('cpu_bf16_compute_restored', **restored_bf16)
             if self.plan['actor']['exclusive_cpu_packed_weights']:
-                dist.barrier()
-                for layer in model._kt_wrappers:
-                    if layer.wrapper is not None:
-                        layer.wrapper.resume_packed_weights()
-                dist.barrier()
-                self.event('cpu_packed_restored', next_round=str(next_round))
+                expect_mode = "mmap_slab" if self.plan['actor']['reclaim_actor_packed_pages'] else "legacy"
+                restored_packed = transition_packed_weights(model, resume=True, expect_mode=expect_mode)
+                save(next_round / f"actor-packed-restored-rank{self.rank}.json", restored_packed)
+                self.event(
+                    'cpu_packed_restored',
+                    next_round=str(next_round),
+                    layers=restored_packed['layers'],
+                    logical_bytes=restored_packed['logical_bytes'],
+                    mapped_bytes=restored_packed['mapped_bytes'],
+                    seconds=restored_packed['seconds'],
+                )
             if self.plan['actor']['retire_cpu_gradients_during_rollout']:
                 restored_cpu = transition_gradients(model, resume=True)
                 self.event('cpu_gradients_restored', **restored_cpu)
@@ -426,6 +577,10 @@ class Evidence(TrainerCallback):
 class GRPOTrainer(BF16AccumulationTrainerMixin, Trainer):
     def _save_checkpoint(self, model, trial):
         started = time.monotonic()
+        for layer in getattr(model, '_kt_wrappers', ()):
+            backend = getattr(layer, 'wrapper', None)
+            if backend is not None and getattr(backend, '_bf16_compute_retired', False):
+                raise RuntimeError('Refusing checkpoint save while Actor CPU BF16 compute copy is retired')
         if self.evidence.plan['actor']['stream_cpu_expert_publication'] and self.args.save_only_model:
             # KTRL-owned model-only protocol at this application's existing save
             # extension point. Full persistent saves retain the original path.
@@ -675,6 +830,26 @@ def main(config_path, batch_dir, folder, restore_from=None, resume_training=Fals
     save(folder/f"router-cleanup-rank{dist.get_rank()}.json", router_cleanup)
     if not model._kt_wrappers:
         raise RuntimeError("Actor model has no KT expert layers")
+    expect_allocator = "mmap_slab" if plan["actor"]["reclaim_actor_packed_pages"] else "legacy"
+    allocator_error = [None]
+    allocator_proof = None
+    if rank == 0:
+        try:
+            allocator_proof = verify_packed_weight_allocator(model, expect_mode=expect_allocator)
+            save(folder / f"packed-allocator-init-rank{rank}.json", allocator_proof)
+        except BaseException as exc:
+            allocator_error[0] = repr(exc)
+    dist.broadcast_object_list(allocator_error, src=0)
+    if allocator_error[0] is not None:
+        raise RuntimeError(f"Initial packed weight allocator verification failed: {allocator_error[0]}")
+    if allocator_proof is not None:
+        evidence.event(
+            "packed_allocator_verified",
+            expected_mode=expect_allocator,
+            layers=allocator_proof["layers"],
+            total_logical_bytes=allocator_proof["total_logical_bytes"],
+            total_mapped_bytes=allocator_proof["total_mapped_bytes"],
+        )
     model.config.use_cache=False
     evidence.event("loaded",wrappers=len(model._kt_wrappers))
     trainer = GRPOTrainer(dataset,evidence,model=model,args=args,data_collator=collate,
@@ -709,12 +884,16 @@ def finish_round(trainer, evidence, model, *, model_only, synchronize=False, che
     if rank == 0:
         save(folder/"native-expert-profile.json", collect_kt_sft_profile(model))
     if synchronize and evidence.plan['actor']['exclusive_cpu_packed_weights']:
-        dist.barrier()
-        for layer in model._kt_wrappers:
-            if layer.wrapper is not None:
-                layer.wrapper.suspend_packed_weights()
-        dist.barrier()
-        evidence.event('cpu_packed_retired')
+        expect_mode = "mmap_slab" if evidence.plan['actor']['reclaim_actor_packed_pages'] else "legacy"
+        retired_packed = transition_packed_weights(model, resume=False, expect_mode=expect_mode)
+        save(folder / f"actor-packed-retired-rank{rank}.json", retired_packed)
+        evidence.event(
+            'cpu_packed_retired',
+            layers=retired_packed['layers'],
+            logical_bytes=retired_packed['logical_bytes'],
+            mapped_bytes=retired_packed['mapped_bytes'],
+            seconds=retired_packed['seconds'],
+        )
     assert trainer.state.global_step==evidence.target_step and len(trainer.seen)==len(dataset)//world
     all_uids=[None]*world
     dist.all_gather_object(all_uids,trainer.seen)

@@ -7,7 +7,7 @@ def plan_actor(config, placement):
     label = "actor_rollout_ref.actor"
     fields(config, label, (
         "strategy", "world_size", "training_scope", "kt_num_gpu_experts",
-        "kt_num_threads", "kt_threadpool_count", "nonexpert_parameter_dtype", "reduce_dtype", "gradient_accumulation_dtype", "learning_rate", "ppo_mini_batch_size", "ppo_epochs", "shuffle", "data_loader_seed", "offload_gpu_state_during_rollout", "retire_cpu_gradients_during_rollout", "parking_slab_mib", "exclusive_cpu_packed_weights", "stream_cpu_expert_publication",
+        "kt_num_threads", "kt_threadpool_count", "nonexpert_parameter_dtype", "reduce_dtype", "gradient_accumulation_dtype", "learning_rate", "ppo_mini_batch_size", "ppo_epochs", "shuffle", "data_loader_seed", "offload_gpu_state_during_rollout", "retire_cpu_gradients_during_rollout", "parking_slab_mib", "exclusive_cpu_packed_weights", "stream_cpu_expert_publication", "reclaim_actor_packed_pages", "retire_actor_bf16_compute_copy", "bf16_restore_threads",
     ))
     strategy = require(config.get("strategy", "fsdp2"), f"{label}.strategy", ("fsdp2",))
     scope = require(config.get("training_scope", "full"), f"{label}.training_scope", ("full",))
@@ -29,7 +29,36 @@ def plan_actor(config, placement):
     streaming = config.get("stream_cpu_expert_publication", False)
     if type(streaming) is not bool or (streaming and not exclusive):
         raise ValueError(f"{label}.stream_cpu_expert_publication requires exclusive CPU packed residency")
+    reclaim_packed = config.get("reclaim_actor_packed_pages", False)
+    if type(reclaim_packed) is not bool:
+        raise ValueError(f"{label}.reclaim_actor_packed_pages must be boolean")
+    if reclaim_packed and (scope != "full" or placement["gpu"]["count"] != 0 or not retire or not exclusive):
+        raise ValueError(
+            f"{label}.reclaim_actor_packed_pages requires full training scope, "
+            "0 GPU routed experts, retire_cpu_gradients_during_rollout=true, and exclusive_cpu_packed_weights=true"
+        )
+    retire_bf16 = config.get("retire_actor_bf16_compute_copy", False)
+    if type(retire_bf16) is not bool:
+        raise ValueError(f"{label}.retire_actor_bf16_compute_copy must be boolean")
+    if retire_bf16 and (not reclaim_packed or not streaming or not exclusive or not retire
+                        or scope != "full" or placement["gpu"]["count"] != 0):
+        raise ValueError(
+            f"{label}.retire_actor_bf16_compute_copy requires reclaim_actor_packed_pages=true, "
+            "stream_cpu_expert_publication=true, exclusive_cpu_packed_weights=true, "
+            "retire_cpu_gradients_during_rollout=true, full training scope, and 0 GPU routed experts"
+        )
+    bf16_restore_threads = (
+        integer(config["bf16_restore_threads"], f"{label}.bf16_restore_threads", 1, 256)
+        if config.get("bf16_restore_threads") is not None
+        else None
+    )
+    if "bf16_restore_threads" in config and config["bf16_restore_threads"] is None:
+        raise ValueError(f"{label}.bf16_restore_threads must be a positive integer when specified")
+    kt_num_threads = integer(config.get("kt_num_threads", 48), f"{label}.kt_num_threads")
     return {
+        "reclaim_actor_packed_pages": reclaim_packed,
+        "retire_actor_bf16_compute_copy": retire_bf16,
+        "bf16_restore_threads": bf16_restore_threads if bf16_restore_threads is not None else kt_num_threads,
         "stream_cpu_expert_publication": streaming,
         "exclusive_cpu_packed_weights": exclusive,
         "retire_cpu_gradients_during_rollout": retire,
@@ -59,9 +88,10 @@ def plan_actor(config, placement):
             "kt_expert_weight_format": "bf16",
             "kt_train_mode": scope,
             "kt_num_gpu_experts": placement["gpu"]["count"],
-            "kt_num_threads": integer(config.get("kt_num_threads", 48), f"{label}.kt_num_threads"),
+            "kt_num_threads": kt_num_threads,
             "kt_threadpool_count": pools,
             "kt_tp_enabled": pools > 1,
+            "kt_packed_weight_allocator": "mmap_slab" if reclaim_packed else "legacy",
         },
         "expert_placement": placement,
         "ownership_target": {

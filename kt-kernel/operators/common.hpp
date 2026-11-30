@@ -227,6 +227,21 @@ struct QuantConfig {
   bool per_channel = false;  // Per-channel quantization (GLM-4.7-FP8 style)
 };
 
+enum class PackedWeightAllocatorMode : int {
+  LegacyAlignedAlloc = 0,
+  MmapSlab = 1,
+};
+
+struct PackedWeightAllocatorStats {
+  int tp_part_idx = 0;
+  int allocator_mode = 0;
+  uint64_t owner_generation = 0;
+  size_t logical_bytes = 0;
+  size_t mapped_bytes = 0;
+  uintptr_t base_addr = 0;
+  bool mmap_active = false;
+};
+
 struct GeneralMOEConfig {
   // Basic Config
   int expert_num;
@@ -300,6 +315,10 @@ struct GeneralMOEConfig {
   // Internal allocation policy selected by the SFT constructor, before base
   // buffers are allocated. Not exposed as a Python/YAML configuration option.
   bool reuse_recompute_workspace = false;
+
+  // Packed BufferB weight allocation mode (0 = legacy aligned_alloc, 1 = mmap_slab).
+  // Default 0 preserves legacy behavior for Rollout and all callers unless explicitly opted in.
+  int packed_weight_allocator_mode = static_cast<int>(PackedWeightAllocatorMode::LegacyAlignedAlloc);
 
   // for llamafile
   int m_block = 4;

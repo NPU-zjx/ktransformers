@@ -7,6 +7,7 @@ from pathlib import Path
 import socket
 import struct
 import threading
+import time
 import uuid
 
 import torch
@@ -46,10 +47,14 @@ class ProjectionServer:
         self.records = []
         for wrapper in sorted(wrappers, key=lambda w: int(w.layer_idx)):
             backend = getattr(wrapper, 'wrapper', wrapper)
+            if getattr(backend, '_bf16_compute_retired', False):
+                raise RuntimeError('Cannot export projection stream while BF16 compute copy is retired')
             layer = str(wrapper.layer_idx)
             shapes, checksums = {}, {}
             for projection, name in enumerate(NAMES):
                 parameter = getattr(backend, name + '_proj_buf')
+                if getattr(parameter, '_ktrl_bf16_compute_retired', False) or parameter.numel() == 0:
+                    raise RuntimeError('Cannot export retired or zero-storage BF16 expert parameter')
                 if parameter.dtype != torch.bfloat16 or parameter.ndim != 3:
                     raise ValueError('Projection stream requires full BF16 expert parameters')
                 key = (layer, projection)
@@ -66,22 +71,65 @@ class ProjectionServer:
                           socket=self.socket_path, slot=self.slot_path, slot_bytes=self.slot_bytes,
                           dtype='BF16', layers=layers, transfer_budget_bytes=2**30)
         self.done, self.error = threading.Event(), None
+        self.cancelled = False
+        self._cancel_event = threading.Event()
+        self._lock = threading.Lock()
+        self._active_connection = None
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.listener.bind(self.socket_path)
-        os.chmod(self.socket_path, 0o600)
-        self.listener.listen(1)
-        self.listener.settimeout(1800)
-        fd = os.open(self.slot_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
-            os.ftruncate(fd, self.slot_bytes)
-        finally:
-            os.close(fd)
+            self.listener.bind(self.socket_path)
+            os.chmod(self.socket_path, 0o600)
+            self.listener.listen(1)
+            self.listener.settimeout(0.5)
+            fd = os.open(self.slot_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                os.ftruncate(fd, self.slot_bytes)
+            finally:
+                os.close(fd)
+        except BaseException:
+            try: self.listener.close()
+            except OSError: pass
+            for path in (self.socket_path, self.slot_path):
+                try: os.unlink(path)
+                except FileNotFoundError: pass
+            self.parameters.clear()
+            raise
         self.thread = threading.Thread(target=self._serve, name='ktrl-projection-owner', daemon=True)
         self.thread.start()
 
+    def _accept_with_cancel(self, timeout=1800.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            if self._cancel_event.is_set():
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('Timed out waiting for projection stream consumer')
+            self.listener.settimeout(min(0.5, remaining))
+            try:
+                connection, _ = self.listener.accept()
+                return connection
+            except socket.timeout:
+                continue
+            except OSError:
+                if self._cancel_event.is_set():
+                    return None
+                raise
+
     def _serve(self):
         try:
-            with self.listener.accept()[0] as connection:
+            connection = self._accept_with_cancel(timeout=1800.0)
+            if connection is None:
+                self.cancelled = True
+                return
+            with self._lock:
+                if self._cancel_event.is_set():
+                    try: connection.close()
+                    except OSError: pass
+                    self.cancelled = True
+                    return
+                self._active_connection = connection
+            with connection:
                 connection.settimeout(1800)
                 _, uid, _ = struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                 if uid != os.getuid():
@@ -95,6 +143,9 @@ class ProjectionServer:
                                 raise RuntimeError('Projection version/nonce mismatch')
                             send(stream, dict(op='hello', version=self.version))
                             for sequence, row in enumerate(self.records):
+                                if self._cancel_event.is_set():
+                                    self.cancelled = True
+                                    return
                                 request = receive(stream)
                                 expected = dict(op='get', sequence=sequence, **row)
                                 if request != expected:
@@ -110,20 +161,78 @@ class ProjectionServer:
                         finally:
                             del target
         except BaseException as exc:
-            self.error = repr(exc)
-            (self.output/'projection-stream-failed.json').write_text(json.dumps(dict(error=self.error)))
+            if self._cancel_event.is_set():
+                self.cancelled = True
+            else:
+                self.error = repr(exc)
+                try:
+                    (self.output/'projection-stream-failed.json').write_text(json.dumps(dict(error=self.error)))
+                except OSError:
+                    pass
         finally:
-            self.listener.close()
+            with self._lock:
+                self._active_connection = None
+            try: self.listener.close()
+            except OSError: pass
             for path in (self.socket_path, self.slot_path):
                 try: os.unlink(path)
                 except FileNotFoundError: pass
+            self.parameters.clear()
             self.done.set()
 
+    def cancel(self, timeout=10.0):
+        """Idempotently abort serving, unblock sockets, join thread, release parameter refs, and unlink own nonce files."""
+        self._cancel_event.set()
+        with self._lock:
+            conn = self._active_connection
+        if conn is not None:
+            try: conn.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+            try: conn.close()
+            except OSError: pass
+        try: self.listener.close()
+        except OSError: pass
+        if threading.current_thread() is not self.thread:
+            self.thread.join(timeout=timeout)
+            if self.thread.is_alive():
+                raise RuntimeError('ProjectionServer thread did not terminate within cancel timeout')
+        for path in (self.socket_path, self.slot_path):
+            try: os.unlink(path)
+            except FileNotFoundError: pass
+        self.parameters.clear()
+        self.done.set()
+
+    def close(self, timeout=10.0):
+        """Idempotently ensure thread exited, resources unlinked, and parameter references dropped."""
+        if not self.done.is_set():
+            self.cancel(timeout=timeout)
+            return
+        if threading.current_thread() is not self.thread:
+            self.thread.join(timeout=timeout)
+            if self.thread.is_alive():
+                raise RuntimeError('ProjectionServer thread did not terminate within close timeout')
+        try: self.listener.close()
+        except OSError: pass
+        for path in (self.socket_path, self.slot_path):
+            try: os.unlink(path)
+            except FileNotFoundError: pass
+        self.parameters.clear()
+
     def wait(self, timeout=1800):
-        if not self.done.wait(timeout):
-            raise TimeoutError('Projection publication consumer did not finish')
-        if self.error:
-            raise RuntimeError(self.error)
+        try:
+            if not self.done.wait(timeout):
+                self.cancel(timeout=10.0)
+                raise TimeoutError('Projection publication consumer did not finish')
+            if threading.current_thread() is not self.thread:
+                self.thread.join(timeout=10.0)
+                if self.thread.is_alive():
+                    raise RuntimeError('ProjectionServer thread did not join cleanly')
+            if self.cancelled:
+                raise RuntimeError('Projection publication was cancelled')
+            if self.error:
+                raise RuntimeError(self.error)
+        finally:
+            self.close(timeout=10.0)
 
 
 class ProjectionReceiver:
@@ -203,18 +312,51 @@ def export_projection_index(wrappers, checkpoint, version):
     _SERVERS[key] = server
     target = checkpoint/'kt_full_experts.index.json'
     temporary = target.with_suffix('.tmp')
-    with temporary.open('x') as stream:
-        json.dump(server.index, stream, sort_keys=True)
-        stream.flush();os.fsync(stream.fileno())
-    os.replace(temporary,target)
+    created_temporary = False
+    try:
+        with temporary.open('x') as stream:
+            created_temporary = True
+            json.dump(server.index, stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    except BaseException:
+        if created_temporary:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+        if _SERVERS.get(key) is server:
+            _SERVERS.pop(key, None)
+        server.cancel(timeout=10.0)
+        raise
     return server.index
 
 
-def wait_projection_export(checkpoint):
+def wait_projection_export(checkpoint, timeout=1800):
     key = str(Path(checkpoint).resolve())
     server = _SERVERS.pop(key, None)
     if server is not None:
-        server.wait()
+        server.wait(timeout=timeout)
+
+
+def cancel_projection_export(checkpoint, timeout=10.0):
+    if checkpoint is None:
+        return False
+    key = str(Path(checkpoint).resolve())
+    server = _SERVERS.pop(key, None)
+    if server is None:
+        return False
+    server.cancel(timeout=timeout)
+    return True
+
+
+def get_projection_server_nonce(checkpoint):
+    if checkpoint is None:
+        return None
+    key = str(Path(checkpoint).resolve())
+    server = _SERVERS.get(key)
+    return server.nonce if server is not None else None
 
 
 def load_native_projection_layer(wrapper, mapping, receiver, output):

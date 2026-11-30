@@ -116,6 +116,7 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
         group_size: int = 128,
         zero_point: bool = True,
         full_weight_grad: bool = False,
+        packed_weight_allocator: str = "legacy",
         swiglu_limit: float = 0.0,
     ):
         if not _HAS_AMX_SFT_SUPPORT and not (is_mxfp4_sft_method(method) or is_rawint4_sft_method(method)):
@@ -158,6 +159,18 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
         self.group_size = group_size
         self.zero_point = zero_point
         self.swiglu_limit = float(swiglu_limit)
+        if not isinstance(packed_weight_allocator, str) or packed_weight_allocator not in {"legacy", "mmap_slab"}:
+            raise ValueError(
+                f"packed_weight_allocator must be 'legacy' or 'mmap_slab', got {packed_weight_allocator!r}"
+            )
+        if packed_weight_allocator == "mmap_slab":
+            if method != "AMXBF16_SFT" or not self._full_weight_grad or self.lora_rank != 0 or self.num_gpu_experts != 0:
+                raise ValueError(
+                    "packed_weight_allocator='mmap_slab' requires pure CPU AMXBF16_SFT full training "
+                    "(full_weight_grad=True, lora_rank=0, num_gpu_experts=0)"
+                )
+        self.packed_weight_allocator = packed_weight_allocator
+        self._last_packed_allocator_stats: Optional[dict] = None
 
         if not (is_mxfp4_sft_method(method) or is_rawint4_sft_method(method)) and self.swiglu_limit != 0.0:
             raise ValueError(f"swiglu_limit is only supported by MXFP4_SFT/RAWINT4_SFT, got {method!r}")
@@ -234,7 +247,84 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
 
         self._moe_class = moe_class
 
-    def suspend_packed_weights(self) -> None:
+    def _apply_packed_weight_allocator(self, config) -> None:
+        if self.packed_weight_allocator == "mmap_slab":
+            if not hasattr(config, "packed_weight_allocator_mode"):
+                raise RuntimeError(
+                    "P0 mmap_slab requested but kt_kernel_ext MOESFTConfig lacks packed_weight_allocator_mode; "
+                    "rebuild kt_kernel_ext before enabling reclaim_actor_packed_pages"
+                )
+            config.packed_weight_allocator_mode = 1
+        elif hasattr(config, "packed_weight_allocator_mode"):
+            config.packed_weight_allocator_mode = 0
+
+    def _verify_packed_weight_allocator(
+        self,
+        native,
+        *,
+        previous_generations: Optional[List[int]] = None,
+    ) -> Optional[dict]:
+        getter = getattr(native, "packed_weight_allocator_stats", None)
+        if self.packed_weight_allocator == "mmap_slab":
+            if not callable(getter):
+                raise RuntimeError(
+                    "P0 mmap_slab requested but native object lacks packed_weight_allocator_stats(); "
+                    "rebuild kt_kernel_ext before enabling reclaim_actor_packed_pages"
+                )
+            stats = getter()
+            if stats.get("allocator_mode") != "mmap_slab":
+                raise RuntimeError(
+                    f"Layer {self.layer_idx}: expected packed allocator_mode='mmap_slab', got {stats!r}"
+                )
+            if stats.get("all_mmap_active") is not True:
+                raise RuntimeError(
+                    f"Layer {self.layer_idx}: expected all TP parts mmap_active=True, got {stats!r}"
+                )
+            logical = int(stats.get("total_logical_bytes", 0))
+            mapped = int(stats.get("total_mapped_bytes", 0))
+            if logical <= 0 or mapped < logical:
+                raise RuntimeError(
+                    f"Layer {self.layer_idx}: invalid mmap slab sizes logical={logical}, mapped={mapped}"
+                )
+            parts = stats.get("parts", [])
+            if not parts:
+                raise RuntimeError(f"Layer {self.layer_idx}: empty packed_weight_allocator_stats parts")
+            for idx, part in enumerate(parts):
+                if (part.get("allocator_mode") != "mmap_slab"
+                        or part.get("mmap_active") is not True
+                        or int(part.get("mapped_bytes", 0)) < int(part.get("logical_bytes", 0))
+                        or int(part.get("logical_bytes", 0)) <= 0
+                        or int(part.get("base_addr", 0)) == 0
+                        or int(part.get("owner_generation", 0)) <= 0):
+                    raise RuntimeError(f"Layer {self.layer_idx} TP part {idx}: invalid mmap slab stats {part!r}")
+                if previous_generations is not None:
+                    if len(parts) != len(previous_generations):
+                        raise RuntimeError(
+                            f"Layer {self.layer_idx}: TP part count changed ({len(previous_generations)} -> {len(parts)})"
+                        )
+                    if int(part["owner_generation"]) <= int(previous_generations[idx]):
+                        raise RuntimeError(
+                            f"Layer {self.layer_idx} TP part {idx}: owner_generation did not advance "
+                            f"({previous_generations[idx]} -> {part['owner_generation']})"
+                        )
+            self._last_packed_allocator_stats = stats
+            return stats
+        if callable(getter):
+            stats = getter()
+            if stats.get("allocator_mode") != "legacy" or stats.get("all_mmap_active") is not False:
+                raise RuntimeError(
+                    f"Layer {self.layer_idx}: legacy allocator expected but native reported {stats!r}"
+                )
+            self._last_packed_allocator_stats = stats
+            return stats
+        return None
+
+    def packed_weight_allocator_stats(self) -> Optional[dict]:
+        if self.moe is not None and callable(getattr(self.moe, "packed_weight_allocator_stats", None)):
+            return self.moe.packed_weight_allocator_stats()
+        return self._last_packed_allocator_stats
+
+    def suspend_packed_weights(self) -> dict:
         """Release the private packed owner after all forward/backward consumers."""
         import sys
         self._check_gradient_residency_idle()
@@ -246,21 +336,58 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             raise RuntimeError("An inference forward is pending")
         if sys.getrefcount(self.moe) != 2:
             raise RuntimeError("External native owner reference prevents packed retirement")
+        before_stats = self.packed_weight_allocator_stats()
         self.cpu_infer.sync()
         for event, _ in self._inference_inflight:
             event.synchronize()
         self._inference_inflight.clear()
         self.moe = None
+        config = getattr(self, "_native_residency_config", None)
+        if config is not None:
+            config.gate_proj = 0
+            config.up_proj = 0
+            config.down_proj = 0
         self._packed_suspended = True
+        self._retired_packed_owner_generations = (
+            [int(p["owner_generation"]) for p in before_stats.get("parts", [])]
+            if isinstance(before_stats, dict) and before_stats.get("parts")
+            else None
+        )
+        return {
+            "layer_idx": int(self.layer_idx),
+            "allocator_mode": (
+                before_stats.get("allocator_mode")
+                if isinstance(before_stats, dict)
+                else self.packed_weight_allocator
+            ),
+            "logical_bytes": int(before_stats.get("total_logical_bytes", 0)) if isinstance(before_stats, dict) else 0,
+            "mapped_bytes": int(before_stats.get("total_mapped_bytes", 0)) if isinstance(before_stats, dict) else 0,
+            "owner_generations": self._retired_packed_owner_generations,
+        }
 
-    def resume_packed_weights(self) -> None:
+    def resume_packed_weights(self) -> dict:
         if not getattr(self, "_packed_suspended", False) or self.moe is not None:
             raise RuntimeError("Packed weights are not suspended")
+        if getattr(self, "_bf16_compute_retired", False):
+            raise RuntimeError("Restore BF16 compute copy before resuming packed weights")
+        expected_shapes = self.expected_full_base_weight_shapes()
+        for name, expected_shape in expected_shapes.items():
+            buf = getattr(self, name, None)
+            if (buf is None or buf.device.type != "cpu" or buf.dtype != torch.bfloat16
+                    or tuple(buf.shape) != expected_shape or not buf.is_contiguous()):
+                raise RuntimeError(
+                    f"Layer {self.layer_idx} {name}: invalid BF16 compute buffer before packed resume"
+                )
         config = self._native_residency_config
+        self._apply_packed_weight_allocator(config)
         config.gate_proj = self.gate_proj_buf.data_ptr()
         config.up_proj = self.up_proj_buf.data_ptr()
         config.down_proj = self.down_proj_buf.data_ptr()
         native = self._moe_class(config)
+        stats = self._verify_packed_weight_allocator(
+            native,
+            previous_generations=getattr(self, "_retired_packed_owner_generations", None),
+        )
         self.cpu_infer.submit(native.load_weights_task())
         self.cpu_infer.sync()
         if config.share_backward_bb:
@@ -273,6 +400,20 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
         self._base_weights_dirty = False
         self._packed_suspended = False
         self._packed_allocation_generation = getattr(self, "_packed_allocation_generation", 0) + 1
+        return {
+            "layer_idx": int(self.layer_idx),
+            "allocator_mode": (
+                stats.get("allocator_mode") if isinstance(stats, dict) else self.packed_weight_allocator
+            ),
+            "logical_bytes": int(stats.get("total_logical_bytes", 0)) if isinstance(stats, dict) else 0,
+            "mapped_bytes": int(stats.get("total_mapped_bytes", 0)) if isinstance(stats, dict) else 0,
+            "owner_generations": (
+                [int(p["owner_generation"]) for p in stats.get("parts", [])]
+                if isinstance(stats, dict) and stats.get("parts")
+                else None
+            ),
+            "generation": int(self._packed_allocation_generation),
+        }
 
     # ========== Template method: C++ task construction ==========
 
@@ -413,6 +554,7 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
         config.authoritative_optimizer_grads = self._uses_authoritative_optimizer_grads
         config.physical_to_logical_map = self._physical_to_logical_map_cpu.data_ptr()
         config.swiglu_limit = self.swiglu_limit
+        self._apply_packed_weight_allocator(config)
 
         if getattr(self, "_use_kt_direct_load", False):
             config.load = True
@@ -477,6 +619,7 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
 
         self._native_residency_config = config
         self.moe = self._moe_class(config)
+        self._verify_packed_weight_allocator(self.moe)
 
         self.cpu_infer.submit(self.moe.load_weights_task())
         self.cpu_infer.sync()
@@ -1044,6 +1187,10 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             raise RuntimeError("Weights not loaded. Call load_weights() first.")
         if not self._full_weight_grad:
             return  # No base weights to update in LoRA mode
+        if getattr(self, "_bf16_compute_retired", False):
+            raise RuntimeError("Restore BF16 compute copy before update_base_weights()")
+        if getattr(self, "_packed_suspended", False) or self.moe is None:
+            raise RuntimeError("Resume packed weights before update_base_weights()")
         if self.gate_proj_buf is None:
             raise RuntimeError("Base weight buffers not initialized. Call init_full_weight_grad_buffers() first.")
 
@@ -1083,6 +1230,10 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             down_proj=self.down_proj,
             physical_to_logical_map_cpu=physical_to_logical_map,
         )
+        # Clear temporary aliases so gate_proj_buf/up_proj_buf/down_proj_buf remain sole storage owners.
+        self.gate_proj = None
+        self.up_proj = None
+        self.down_proj = None
 
     def save_backward_weights_from_tensors(
         self,

@@ -275,6 +275,7 @@ class KTConfig:
     kt_share_cache_pool: bool | None = (
         None  # auto-set by trainer_config_process, not user-facing
     )
+    kt_packed_weight_allocator: str | None = None  # "legacy" | "mmap_slab"
     kt_force_fused_expert_lora: bool | None = None
 
     # Cache
@@ -428,6 +429,20 @@ class KTConfig:
             raise ValueError(
                 "kt_weight_lifecycle must be one of ['ephemeral', 'persistent'], "
                 f"got {self.kt_weight_lifecycle!r}"
+            )
+        if self.kt_packed_weight_allocator is None:
+            self.kt_packed_weight_allocator = "legacy"
+        elif not isinstance(self.kt_packed_weight_allocator, str):
+            raise ValueError(
+                "kt_packed_weight_allocator must be 'legacy' or 'mmap_slab', "
+                f"got {self.kt_packed_weight_allocator!r}"
+            )
+        else:
+            self.kt_packed_weight_allocator = self.kt_packed_weight_allocator.strip().lower()
+        if self.kt_packed_weight_allocator not in {"legacy", "mmap_slab"}:
+            raise ValueError(
+                "kt_packed_weight_allocator must be one of ['legacy', 'mmap_slab'], "
+                f"got {self.kt_packed_weight_allocator!r}"
             )
 
         forwarded_policy = os.environ.get(_ACTIVATION_POLICY_ENV)

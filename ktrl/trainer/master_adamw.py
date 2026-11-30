@@ -1,7 +1,26 @@
 """FP32 optimizer masters for native KT BF16 CPU buffers; GPU AdamW stays native."""
+import math
 import torch
 from torch.optim import AdamW
 from torch.optim._functional import adamw
+
+
+def _normalize_cpu_step(value):
+    if isinstance(value, bool):
+        raise ValueError(f'Invalid CPU expert optimizer step: bool {value!r}')
+    if torch.is_tensor(value):
+        if value.dtype == torch.bool or value.is_complex():
+            raise ValueError(f'Invalid CPU expert optimizer step dtype: {value.dtype}')
+        if value.ndim != 0:
+            raise ValueError(f'CPU expert optimizer step must be a 0-D scalar tensor, got shape {tuple(value.shape)}')
+        scalar = float(value.detach().to('cpu').item())
+    elif isinstance(value, (int, float)):
+        scalar = float(value)
+    else:
+        raise ValueError(f'Invalid CPU expert optimizer step type: {type(value).__name__}')
+    if not math.isfinite(scalar) or scalar < 0.0 or scalar != math.trunc(scalar):
+        raise ValueError(f'CPU expert optimizer step must be a finite non-negative integer, got {scalar!r}')
+    return torch.tensor(scalar, dtype=torch.float32, device='cpu')
 
 
 def assert_compute_copy(parameter,master,chunk=1048576):
@@ -28,6 +47,20 @@ class MasterAdamW(AdamW):
     def step(self,closure=None):
         if closure is not None:raise ValueError('MasterAdamW does not support closures')
         owned=[(g,p,p.grad) for g in self.param_groups for p in g['params'] if id(p) in self.cpu_ids]
+        for _,p,grad in owned:
+            if getattr(p,'_ktrl_bf16_compute_retired',False):
+                raise RuntimeError('MasterAdamW.step() refused: CPU BF16 compute copy is retired; restore before stepping')
+            st=self.state.get(p)
+            if st:
+                if 'master' in st and tuple(p.shape)!=tuple(st['master'].shape):
+                    raise RuntimeError('MasterAdamW.step() refused: CPU BF16 compute shape differs from FP32 master')
+                if grad is not None:
+                    for key in ('master','exp_avg','exp_avg_sq'):
+                        if key not in st or not torch.is_tensor(st[key]) or st[key].dtype!=torch.float32 or st[key].device.type!='cpu':
+                            raise RuntimeError(f'MasterAdamW.step() refused: invalid CPU optimizer {key} state')
+                    if 'step' not in st or not torch.is_tensor(st['step']) or st['step'].device.type!='cpu':
+                        raise RuntimeError('MasterAdamW.step() refused: invalid CPU optimizer step state')
+                    _normalize_cpu_step(st['step'])
         # Let PyTorch update only GPU FP32 shards. CPU BF16 buffers must never
         # receive a second update or get native zeros_like(BF16) moment state.
         try:
@@ -61,21 +94,35 @@ class MasterAdamW(AdamW):
     def load_state_dict(self,state_dict):
         # Optimizer.load_state_dict normally casts all floating state to p.dtype.
         # Strip KT state before that cast, then restore the ORIGINAL FP32 tensors.
+        # Validate retired flags, shapes, dtypes, and BF16-vs-master parity BEFORE
+        # calling super().load_state_dict() so any rejection leaves live state intact.
+        if len(self.param_groups)!=len(state_dict['param_groups']):
+            raise ValueError('loaded state dict has a different number of parameter groups')
         cpu=[]
-        assert len(self.param_groups)==len(state_dict['param_groups'])
         sanitized=dict(state_dict,state=dict(state_dict['state']))
         for live,saved in zip(self.param_groups,state_dict['param_groups']):
-            assert len(live['params'])==len(saved['params'])
+            if len(live['params'])!=len(saved['params']):
+                raise ValueError('loaded state dict contains a parameter group that does not match the size of optimizer\'s group')
             for p,index in zip(live['params'],saved['params']):
-                if id(p) in self.cpu_ids and index in sanitized['state']:
-                    entry=sanitized['state'][index]
-                    if entry:
-                        for key in ('master','exp_avg','exp_avg_sq'):
-                            if key not in entry or entry[key].dtype!=torch.float32:
-                                raise ValueError('Cannot resume a legacy BF16-only expert optimizer as FP32 master')
-                        cpu.append((p,entry))
-                        sanitized['state'][index]={}
+                if id(p) in self.cpu_ids:
+                    if getattr(p,'_ktrl_bf16_compute_retired',False):
+                        raise RuntimeError('MasterAdamW.load_state_dict() refused: CPU BF16 compute copy is retired')
+                    if index in sanitized['state']:
+                        entry=sanitized['state'][index]
+                        if entry:
+                            for key in ('master','exp_avg','exp_avg_sq'):
+                                if key not in entry or not torch.is_tensor(entry[key]) or entry[key].dtype!=torch.float32:
+                                    raise ValueError('Cannot resume a legacy BF16-only expert optimizer as FP32 master')
+                                if tuple(entry[key].shape)!=tuple(p.shape):
+                                    raise ValueError(f'CPU expert optimizer state {key} shape mismatch: {tuple(entry[key].shape)} != {tuple(p.shape)}')
+                            if 'step' not in entry:
+                                raise ValueError('CPU expert optimizer state missing required step entry')
+                            step_tensor=_normalize_cpu_step(entry['step'])
+                            prepared={k:v.to('cpu') if torch.is_tensor(v) else v for k,v in entry.items()}
+                            prepared['step']=step_tensor
+                            assert_compute_copy(p,prepared['master'])
+                            cpu.append((p,prepared))
+                            sanitized['state'][index]={}
         super().load_state_dict(sanitized)
-        for p,entry in cpu:
-            self.state[p]={k:v.to('cpu') if torch.is_tensor(v) else v for k,v in entry.items()}
-            assert_compute_copy(p,self.state[p]['master'])
+        for p,prepared in cpu:
+            self.state[p]=prepared

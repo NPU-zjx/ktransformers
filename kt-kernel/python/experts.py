@@ -152,6 +152,8 @@ class KTMoEWrapper:
         zero_point: bool = True,
         # Full weight gradient mode (for full fine-tuning without LoRA)
         full_weight_grad: bool = False,
+        # Packed BufferB allocator policy for SFT ("legacy" | "mmap_slab")
+        packed_weight_allocator: str = "legacy",
         # V4-Flash 2604B SwiGLU clamp limit. 0.0 = disabled (default for
         # every dtype except DSV4-2604B routed experts, which set this to
         # 10.0 to match trtllm gemm1_clamp_limit / deep_gemm
@@ -262,6 +264,7 @@ class KTMoEWrapper:
                 group_size=group_size,
                 zero_point=zero_point,
                 full_weight_grad=full_weight_grad,
+                packed_weight_allocator=packed_weight_allocator,
                 swiglu_limit=swiglu_limit,
             )
 
@@ -429,6 +432,7 @@ def _create_sft_wrapper(
     group_size: int,
     zero_point: bool,
     full_weight_grad: bool = False,
+    packed_weight_allocator: str = "legacy",
     swiglu_limit: float = 0.0,
 ):
     """
@@ -462,5 +466,6 @@ def _create_sft_wrapper(
         group_size=group_size,
         zero_point=zero_point,
         full_weight_grad=full_weight_grad,
+        packed_weight_allocator=packed_weight_allocator,
         swiglu_limit=swiglu_limit,
     )

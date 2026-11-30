@@ -270,6 +270,9 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         self._checkpoint_output_qlen: int = 0
         self._backward_repack_pending: bool = False
         self._inference_inflight: list[tuple[torch.cuda.Event, _SFTForwardBufferView]] = []
+        self._bf16_compute_retired: bool = False
+        self._bf16_compute_retired_meta: Optional[dict] = None
+        self._bf16_compute_allocation_generation: int = 0
 
         self.moe = None
 
@@ -373,6 +376,8 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
     def _prepare_authoritative_optimizer_grad_write(self, optimizer_grad_scale: float) -> bool:
         if self._authoritative_grad_submission_pending:
             raise RuntimeError("An authoritative optimizer-gradient backward submission is already pending")
+        if getattr(self, "_bf16_compute_retired", False):
+            raise RuntimeError("Restore BF16 compute copy before backward")
         if getattr(self, "_full_grad_suspended", False):
             raise RuntimeError("Resume full gradient buffers before backward")
         scale = float(optimizer_grad_scale)
@@ -441,16 +446,219 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         if max_cache_depth <= 0:
             raise ValueError(f"max_cache_depth must be positive, got {max_cache_depth}")
 
-    def _check_gradient_residency_idle(self) -> None:
+    def _check_residency_idle_common(self) -> None:
+        """Idle check independent of whether self.moe currently exists."""
         if not self._uses_authoritative_optimizer_grads or not self._full_weight_grad or self.lora_rank:
-            raise RuntimeError("Gradient residency supports CPU authoritative full BF16 without LoRA only")
+            raise RuntimeError("CPU residency supports CPU authoritative full BF16 without LoRA only")
         if (self._authoritative_grad_submission_pending or self._cache_depth
                 or getattr(self, "_async_bwd_qlen", None) is not None
                 or getattr(self, "_async_fwd_qlen", None) is not None
-                or getattr(self, "_backward_repack_pending", False)):
-            raise RuntimeError("Cannot change gradient residency while work is pending")
+                or getattr(self, "_pending_buffer", None) is not None
+                or getattr(self, "_backward_repack_pending", False)
+                or getattr(self, "_pending_inference_output_cpu", None) is not None
+                or bool(getattr(self, "_inference_inflight", None))):
+            raise RuntimeError("Cannot change CPU residency while work is pending")
+
+    def _check_gradient_residency_idle(self) -> None:
+        self._check_residency_idle_common()
         if not callable(getattr(self.moe, "invalidate_optimizer_grad_outputs", None)):
             raise RuntimeError("M1 requires a rebuilt native gradient invalidation API")
+
+    def expected_full_base_weight_shapes(self) -> dict[str, tuple[int, int, int]]:
+        return {
+            "gate_proj_buf": (int(self.num_experts), int(self.moe_intermediate_size), int(self.hidden_size)),
+            "up_proj_buf": (int(self.num_experts), int(self.moe_intermediate_size), int(self.hidden_size)),
+            "down_proj_buf": (int(self.num_experts), int(self.hidden_size), int(self.moe_intermediate_size)),
+        }
+
+    def preflight_bf16_compute_retirement(self, optimizer) -> dict:
+        """Validate strict ownership & MasterAdamW FP32 master invariants without mutating state."""
+        import torch.nn as nn
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        self._check_residency_idle_common()
+        if getattr(self, "method", None) != "AMXBF16_SFT":
+            raise RuntimeError("BF16 compute retirement requires AMXBF16_SFT")
+        if not getattr(self, "_full_grad_suspended", False) or self._authoritative_optimizer_grads:
+            raise RuntimeError("Retire CPU gradients before retiring BF16 compute copy")
+        if not getattr(self, "_packed_suspended", False) or self.moe is not None:
+            raise RuntimeError("Retire CPU packed weights before retiring BF16 compute copy")
+        if getattr(self, "_bf16_compute_retired", False):
+            raise RuntimeError("BF16 compute copy is already retired")
+        for alias_name in ("gate_proj", "up_proj", "down_proj"):
+            if getattr(self, alias_name, None) is not None:
+                raise RuntimeError(
+                    f"Layer {self.layer_idx}: residual raw alias wrapper.{alias_name} prevents BF16 compute retirement"
+                )
+        native_cfg = getattr(self, "_native_residency_config", None)
+        if native_cfg is not None:
+            for ptr_name in ("gate_proj", "up_proj", "down_proj"):
+                if getattr(native_cfg, ptr_name, 0) != 0:
+                    raise RuntimeError(
+                        f"Layer {self.layer_idx}: native residency config still holds non-zero {ptr_name} pointer"
+                    )
+        use_count = getattr(torch._C, "_storage_Use_Count", None)
+        if not callable(use_count):
+            raise RuntimeError("Cannot validate BF16 compute storage ownership on this PyTorch")
+        if optimizer is None:
+            raise RuntimeError("BF16 compute retirement requires MasterAdamW optimizer instance")
+        optimizer_param_ids = {id(param) for group in optimizer.param_groups for param in group["params"]}
+
+        expected_shapes = self.expected_full_base_weight_shapes()
+        seen_storage = set()
+        entries = {}
+        total_bytes = 0
+        for name, expected_shape in expected_shapes.items():
+            param = getattr(self, name, None)
+            if not isinstance(param, nn.Parameter):
+                raise RuntimeError(f"Layer {self.layer_idx} {name}: expected nn.Parameter")
+            if param.device.type != "cpu" or param.dtype != torch.bfloat16:
+                raise RuntimeError(
+                    f"Layer {self.layer_idx} {name}: expected CPU BF16 parameter, got {param.dtype} on {param.device}"
+                )
+            if tuple(param.shape) != expected_shape or not param.is_contiguous():
+                raise RuntimeError(
+                    f"Layer {self.layer_idx} {name}: expected contiguous shape {expected_shape}, "
+                    f"got {tuple(param.shape)} (contiguous={param.is_contiguous()})"
+                )
+            if param.grad is not None:
+                raise RuntimeError(f"Layer {self.layer_idx} {name}: parameter.grad must be None before retirement")
+            if id(param) not in optimizer_param_ids:
+                raise RuntimeError(f"Layer {self.layer_idx} {name}: parameter is not registered in optimizer.param_groups")
+            state = optimizer.state.get(param)
+            if not isinstance(state, dict) or not state:
+                raise RuntimeError(
+                    f"Layer {self.layer_idx} {name}: missing FP32 master optimizer state; cannot retire BF16 compute copy"
+                )
+            for state_key in ("master", "exp_avg", "exp_avg_sq"):
+                tensor = state.get(state_key)
+                if (not torch.is_tensor(tensor) or tensor.device.type != "cpu"
+                        or tensor.dtype != torch.float32 or tuple(tensor.shape) != expected_shape
+                        or not tensor.is_contiguous()):
+                    raise RuntimeError(
+                        f"Layer {self.layer_idx} {name}: invalid optimizer state[{state_key!r}] for BF16 retirement"
+                    )
+            step_tensor = state.get("step")
+            if not torch.is_tensor(step_tensor) or step_tensor.numel() != 1:
+                raise RuntimeError(f"Layer {self.layer_idx} {name}: invalid optimizer state['step']")
+            storage_cdata = param.untyped_storage()._cdata
+            storage_nbytes = int(param.untyped_storage().nbytes())
+            expected_nbytes = int(param.numel() * param.element_size())
+            if storage_nbytes < expected_nbytes or expected_nbytes <= 0:
+                raise RuntimeError(
+                    f"Layer {self.layer_idx} {name}: unexpected storage size {storage_nbytes} < {expected_nbytes}"
+                )
+            if storage_cdata in seen_storage:
+                raise RuntimeError(f"Layer {self.layer_idx} {name}: shares storage with another projection")
+            seen_storage.add(storage_cdata)
+            for state_key in ("master", "exp_avg", "exp_avg_sq"):
+                if state[state_key].untyped_storage()._cdata == storage_cdata:
+                    raise RuntimeError(
+                        f"Layer {self.layer_idx} {name}: compute storage aliases optimizer state[{state_key!r}]"
+                    )
+            ref = StorageWeakRef(param.untyped_storage())
+            count = int(use_count(ref.cdata))
+            if count != 1:
+                raise RuntimeError(
+                    f"Layer {self.layer_idx} {name}: external storage alias prevents BF16 compute retirement "
+                    f"(storage_use_count={count})"
+                )
+            entries[name] = {
+                "param_id": id(param),
+                "shape": list(expected_shape),
+                "dtype": str(param.dtype),
+                "storage_nbytes": storage_nbytes,
+                "storage_cdata": int(storage_cdata),
+            }
+            total_bytes += storage_nbytes
+
+        return {
+            "layer_idx": int(self.layer_idx),
+            "entries": entries,
+            "total_storage_bytes": total_bytes,
+        }
+
+    @torch.no_grad()
+    def suspend_bf16_compute_storage(self, optimizer) -> dict:
+        """Retire Actor Python BF16 compute storage via zero-capacity placeholder while preserving nn.Parameter identity."""
+        meta = self.preflight_bf16_compute_retirement(optimizer)
+        self.cpu_infer.sync()
+        post_bytes = 0
+        for name, info in meta["entries"].items():
+            param = getattr(self, name)
+            old_cdata = info["storage_cdata"]
+            param.data = torch.empty((0,), dtype=torch.bfloat16, device="cpu")
+            param._ktrl_bf16_compute_retired = True
+            new_nbytes = int(param.untyped_storage().nbytes())
+            new_cdata = int(param.untyped_storage()._cdata)
+            if new_nbytes != 0 or new_cdata == old_cdata or id(param) != info["param_id"]:
+                raise RuntimeError(f"Layer {self.layer_idx} {name}: failed to release BF16 compute storage cleanly")
+            post_bytes += new_nbytes
+        self._bf16_compute_retired = True
+        self._bf16_compute_retired_meta = meta
+        return {
+            "layer_idx": int(self.layer_idx),
+            "retired_storage_bytes": int(meta["total_storage_bytes"]),
+            "post_storage_bytes": int(post_bytes),
+            "param_ids": {name: info["param_id"] for name, info in meta["entries"].items()},
+            "generation": int(self._bf16_compute_allocation_generation),
+        }
+
+    @torch.no_grad()
+    def resume_bf16_compute_storage(self, optimizer, *, verify_chunk: int = 1048576) -> dict:
+        """Restore contiguous CPU BF16 compute copies from FP32 MasterAdamW masters with bitwise verification."""
+        self._check_residency_idle_common()
+        if not getattr(self, "_bf16_compute_retired", False) or self._bf16_compute_retired_meta is None:
+            raise RuntimeError("BF16 compute copy is not retired")
+        if not getattr(self, "_packed_suspended", False) or self.moe is not None:
+            raise RuntimeError("BF16 compute copy must be restored before packed weights")
+        if optimizer is None:
+            raise RuntimeError("BF16 compute restore requires MasterAdamW optimizer instance")
+
+        meta = self._bf16_compute_retired_meta
+        expected_shapes = self.expected_full_base_weight_shapes()
+        restored_tensors: dict[str, torch.Tensor] = {}
+        restored_bytes = 0
+        for name, expected_shape in expected_shapes.items():
+            param = getattr(self, name, None)
+            info = meta["entries"][name]
+            if param is None or id(param) != info["param_id"]:
+                raise RuntimeError(f"Layer {self.layer_idx} {name}: Parameter identity changed while retired")
+            state = optimizer.state.get(param)
+            if not isinstance(state, dict) or "master" not in state:
+                raise RuntimeError(f"Layer {self.layer_idx} {name}: FP32 master missing during BF16 restore")
+            master = state["master"]
+            if (not torch.is_tensor(master) or master.device.type != "cpu"
+                    or master.dtype != torch.float32 or tuple(master.shape) != expected_shape
+                    or not master.is_contiguous()):
+                raise RuntimeError(f"Layer {self.layer_idx} {name}: invalid FP32 master during BF16 restore")
+            dst = torch.empty(expected_shape, dtype=torch.bfloat16, device="cpu")
+            dst.copy_(master)
+            flat_dst = dst.view(-1)
+            flat_master = master.view(-1)
+            for start in range(0, flat_dst.numel(), verify_chunk):
+                end = start + verify_chunk
+                if not torch.equal(flat_dst[start:end], flat_master[start:end].to(torch.bfloat16)):
+                    raise RuntimeError(
+                        f"Layer {self.layer_idx} {name}: restored BF16 compute copy differs from FP32 master"
+                    )
+            restored_tensors[name] = dst
+            restored_bytes += int(dst.untyped_storage().nbytes())
+
+        for name, dst in restored_tensors.items():
+            param = getattr(self, name)
+            param.data = dst
+            param._ktrl_bf16_compute_retired = False
+
+        self._bf16_compute_retired = False
+        self._bf16_compute_retired_meta = None
+        self._bf16_compute_allocation_generation = int(self._bf16_compute_allocation_generation) + 1
+        return {
+            "layer_idx": int(self.layer_idx),
+            "restored_storage_bytes": int(restored_bytes),
+            "param_ids": {name: info["param_id"] for name, info in meta["entries"].items()},
+            "generation": int(self._bf16_compute_allocation_generation),
+        }
 
     def suspend_full_weight_grad_buffers(self) -> int:
         """Retire known owners at a closed optimizer boundary; no Parameter changes.
@@ -486,6 +694,8 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
     def resume_full_weight_grad_buffers(self) -> int:
         """Rebind fresh buffers; native first use must initialize every expert."""
         self._check_gradient_residency_idle()
+        if getattr(self, "_bf16_compute_retired", False):
+            raise RuntimeError("Restore BF16 compute copy before resuming gradient buffers")
         if not getattr(self, "_full_grad_suspended", False):
             raise RuntimeError("Full gradients are not suspended")
         self.cpu_infer.sync()
@@ -538,6 +748,10 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
             self.register_authoritative_optimizer_grad("base.gate_proj", self.gate_proj_buf, self.grad_gate_proj_buf)
             self.register_authoritative_optimizer_grad("base.up_proj", self.up_proj_buf, self.grad_up_proj_buf)
             self.register_authoritative_optimizer_grad("base.down_proj", self.down_proj_buf, self.grad_down_proj_buf)
+        # Clear any loading-time aliases so *_proj_buf remain sole Python storage owners.
+        for alias_name in ("gate_proj", "up_proj", "down_proj"):
+            if hasattr(self, alias_name):
+                setattr(self, alias_name, None)
         # Legacy backends leave .grad unset here and return these buffers from
         # KTMoEFunction.backward(), preserving their existing AccumulateGrad path.
 
@@ -602,6 +816,10 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
     def _validate_forward_inputs(self, hidden_states: torch.Tensor, expert_ids: torch.Tensor, weights: torch.Tensor):
         if not self._weights_loaded:
             raise RuntimeError("Weights not loaded. Call load_weights() or load_weights_from_tensors() first.")
+        if getattr(self, "_bf16_compute_retired", False):
+            raise RuntimeError("Restore BF16 compute copy before forward")
+        if getattr(self, "_packed_suspended", False):
+            raise RuntimeError("Resume packed weights before forward")
         # Hybrid mode still requires LoRA buffers even though base gradients are
         # enabled.  Only pure Full (lora_rank == 0) may legitimately skip them.
         if self.lora_rank > 0 and not self._lora_initialized and not self._is_skip_lora:

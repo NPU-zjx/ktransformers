@@ -324,7 +324,8 @@ struct SFTSharedPools {
     size_t bwd_work_bytes = 0;
     void* bwd_bb = nullptr;
     size_t bwd_bb_bytes = 0;
-    int bwd_bb_owner_layer = -1;  // layer_idx that last repacked into this pool
+    int bwd_bb_owner_layer = -1;            // layer_idx that last repacked into this pool
+    uint64_t bwd_bb_owner_generation = 0;   // unique packed-weight owner generation that last repacked
     void* cache = nullptr;
     size_t cache_bytes = 0;
   };
@@ -854,6 +855,15 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
     // Persistent buffers (allocated in constructor)
     if (lora_bb_pool_) free(lora_bb_pool_);
     if (backward_bb_locally_owned_ && backward_bb_pool_) free(backward_bb_pool_);
+    if (!backward_bb_locally_owned_ && config_.share_backward_bb) {
+      auto& shared = SFTSharedPools::instance();
+      std::lock_guard<std::mutex> guard(shared.mu);
+      if (tp_part_idx >= 0 && tp_part_idx < static_cast<int>(shared.pools.size()) &&
+          shared.pools[tp_part_idx].bwd_bb_owner_generation == Base::packed_weight_owner_generation_) {
+        shared.pools[tp_part_idx].bwd_bb_owner_layer = -1;
+        shared.pools[tp_part_idx].bwd_bb_owner_generation = 0;
+      }
+    }
     // Pre-transposed LoRA weights
     free_transposed_lora_weights();
   }
@@ -1794,12 +1804,16 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
         // FP8 phase one never publishes the shared pool from an async producer.
         // Serialize the owner check, packed transpose and publication.
         std::lock_guard<std::mutex> owner_guard(shared.bwd_bb_mu);
-        if (shared.pools[tp_part_idx].bwd_bb_owner_layer != config_.layer_idx) {
+        if (!backward_weights_prepared_ ||
+            shared.pools[tp_part_idx].bwd_bb_owner_layer != config_.layer_idx ||
+            shared.pools[tp_part_idx].bwd_bb_owner_generation != Base::packed_weight_owner_generation_) {
           prepare_backward_bb_for_async();
         }
       } else {
-        if (shared.pools[tp_part_idx].bwd_bb_owner_layer != config_.layer_idx) {
-          // Pool was overwritten by another layer or not yet repacked — sync fallback
+        if (!backward_weights_prepared_ ||
+            shared.pools[tp_part_idx].bwd_bb_owner_layer != config_.layer_idx ||
+            shared.pools[tp_part_idx].bwd_bb_owner_generation != Base::packed_weight_owner_generation_) {
+          // Pool was overwritten by another layer/owner or not yet repacked — sync fallback
           prepare_backward_bb_for_async();
         }
       }
@@ -3206,6 +3220,16 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
             down_bb_[physical_expert]->from_mat_strided(down + source_offset, full_intermediate_size, ith, down_nth);
           },
           nullptr);
+      if (config_.share_backward_bb) {
+        backward_weights_prepared_ = false;
+        auto& shared = SFTSharedPools::instance();
+        std::lock_guard<std::mutex> guard(shared.mu);
+        if (tp_part_idx >= 0 && tp_part_idx < static_cast<int>(shared.pools.size()) &&
+            shared.pools[tp_part_idx].bwd_bb_owner_generation == Base::packed_weight_owner_generation_) {
+          shared.pools[tp_part_idx].bwd_bb_owner_layer = -1;
+          shared.pools[tp_part_idx].bwd_bb_owner_generation = 0;
+        }
+      }
     }
   }
 
@@ -3249,8 +3273,12 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
 #endif
 
     auto& shared = SFTSharedPools::instance();
-    shared.ensure_numa_count(tp_part_idx + 1);
-    shared.pools[tp_part_idx].bwd_bb_owner_layer = config_.layer_idx;
+    {
+      std::lock_guard<std::mutex> guard(shared.mu);
+      shared.ensure_numa_count(tp_part_idx + 1);
+      shared.pools[tp_part_idx].bwd_bb_owner_layer = config_.layer_idx;
+      shared.pools[tp_part_idx].bwd_bb_owner_generation = Base::packed_weight_owner_generation_;
+    }
   }
 
   /**

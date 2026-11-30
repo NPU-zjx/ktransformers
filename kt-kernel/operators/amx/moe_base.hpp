@@ -13,8 +13,12 @@
 // #define FORWARD_TIME_PROFILE
 
 #include <immintrin.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -23,7 +27,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,6 +40,11 @@
 #include "../moe-tp.hpp"
 #include "la/amx.hpp"
 #include "llama.cpp/ggml.h"
+
+inline uint64_t next_packed_weight_owner_generation() noexcept {
+  static std::atomic<uint64_t> counter{0};
+  return counter.fetch_add(1, std::memory_order_relaxed) + 1;
+}
 
 template <class T, class Derived>
 class AMX_MOE_BASE {
@@ -60,12 +71,131 @@ class AMX_MOE_BASE {
   };
   std::vector<std::unique_ptr<void, FreeAlignedWeight>> owned_weight_buffers_;
 
+  struct MmapSlabOwner {
+    static constexpr size_t kAlign = 64;
+    void* base = nullptr;
+    size_t mapped_bytes = 0;
+    size_t logical_bytes = 0;
+    size_t cursor = 0;
+    uint64_t generation = 0;
+
+    MmapSlabOwner() = default;
+    MmapSlabOwner(const MmapSlabOwner&) = delete;
+    MmapSlabOwner& operator=(const MmapSlabOwner&) = delete;
+
+    static size_t align_up_checked(size_t value, size_t alignment) {
+      if (alignment == 0) {
+        throw std::invalid_argument("PackedWeightMmapSlab: zero alignment");
+      }
+      if (value > std::numeric_limits<size_t>::max() - (alignment - 1)) {
+        throw std::overflow_error("PackedWeightMmapSlab: size alignment overflow");
+      }
+      return ((value + alignment - 1) / alignment) * alignment;
+    }
+
+    static size_t add_checked(size_t a, size_t b) {
+      if (a > std::numeric_limits<size_t>::max() - b) {
+        throw std::overflow_error("PackedWeightMmapSlab: size addition overflow");
+      }
+      return a + b;
+    }
+
+    static size_t mul_checked(size_t a, size_t b) {
+      if (b != 0 && a > std::numeric_limits<size_t>::max() / b) {
+        throw std::overflow_error("PackedWeightMmapSlab: size multiplication overflow");
+      }
+      return a * b;
+    }
+
+    void allocate(size_t total_logical_bytes) {
+      reset();
+      if (total_logical_bytes == 0) {
+        generation = next_packed_weight_owner_generation();
+        return;
+      }
+      long raw_page_size = ::sysconf(_SC_PAGESIZE);
+      size_t page_size = (raw_page_size > 0) ? static_cast<size_t>(raw_page_size) : 4096;
+      if (page_size < 4096) page_size = 4096;
+      size_t rounded = align_up_checked(total_logical_bytes, page_size);
+      void* ptr = ::mmap(nullptr, rounded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (ptr == MAP_FAILED) {
+        int err = errno;
+        throw std::runtime_error("PackedWeightMmapSlab: mmap failed for " + std::to_string(rounded) +
+                                 " bytes (errno=" + std::to_string(err) + ": " + std::strerror(err) + ")");
+      }
+      base = ptr;
+      mapped_bytes = rounded;
+      logical_bytes = total_logical_bytes;
+      cursor = 0;
+      generation = next_packed_weight_owner_generation();
+    }
+
+    void* carve(size_t bytes) {
+      if (bytes == 0) {
+        return nullptr;
+      }
+      if (base == nullptr) {
+        throw std::logic_error("PackedWeightMmapSlab: carve called on unallocated slab");
+      }
+      size_t aligned = align_up_checked(bytes, kAlign);
+      if (aligned > logical_bytes - cursor) {
+        throw std::out_of_range("PackedWeightMmapSlab: carve exceeds precomputed slab capacity");
+      }
+      void* out = static_cast<char*>(base) + cursor;
+      if ((reinterpret_cast<uintptr_t>(out) % kAlign) != 0) {
+        throw std::logic_error("PackedWeightMmapSlab: carved pointer is not 64-byte aligned");
+      }
+      cursor += aligned;
+      return out;
+    }
+
+    void reset() noexcept {
+      if (base != nullptr && mapped_bytes > 0) {
+        ::munmap(base, mapped_bytes);
+      }
+      base = nullptr;
+      mapped_bytes = 0;
+      logical_bytes = 0;
+      cursor = 0;
+    }
+
+    ~MmapSlabOwner() noexcept { reset(); }
+  };
+
+  // Declared before gate_bb_/up_bb_/down_bb_ so views destruct before munmap().
+  MmapSlabOwner packed_weight_mmap_slab_;
+  uint64_t packed_weight_owner_generation_ = 0;
+  size_t legacy_packed_weight_bytes_ = 0;
+
   void* allocate_weight_buffer(size_t bytes) {
+    if (config_.packed_weight_allocator_mode == static_cast<int>(PackedWeightAllocatorMode::MmapSlab)) {
+      return packed_weight_mmap_slab_.carve(bytes);
+    }
     std::unique_ptr<void, FreeAlignedWeight> buffer(std::aligned_alloc(64, bytes));
     if (!buffer) throw std::bad_alloc();
     void* pointer = buffer.get();
     owned_weight_buffers_.push_back(std::move(buffer));
+    legacy_packed_weight_bytes_ += bytes;
     return pointer;
+  }
+
+  PackedWeightAllocatorStats packed_weight_allocator_stats() const {
+    PackedWeightAllocatorStats stats;
+    stats.tp_part_idx = tp_part_idx;
+    stats.allocator_mode = config_.packed_weight_allocator_mode;
+    stats.owner_generation = packed_weight_owner_generation_;
+    if (config_.packed_weight_allocator_mode == static_cast<int>(PackedWeightAllocatorMode::MmapSlab)) {
+      stats.logical_bytes = packed_weight_mmap_slab_.logical_bytes;
+      stats.mapped_bytes = packed_weight_mmap_slab_.mapped_bytes;
+      stats.base_addr = reinterpret_cast<uintptr_t>(packed_weight_mmap_slab_.base);
+      stats.mmap_active = (packed_weight_mmap_slab_.base != nullptr && packed_weight_mmap_slab_.mapped_bytes > 0);
+    } else {
+      stats.logical_bytes = legacy_packed_weight_bytes_;
+      stats.mapped_bytes = 0;
+      stats.base_addr = 0;
+      stats.mmap_active = false;
+    }
+    return stats;
   }
 
   std::vector<std::shared_ptr<typename T::BufferA>> gate_up_ba_;
@@ -141,6 +271,28 @@ class AMX_MOE_BASE {
     m_local_up_output_ptr_.resize(config_.expert_num);
     m_local_down_output_ptr_.resize(config_.expert_num);
 
+    if (config_.packed_weight_allocator_mode != static_cast<int>(PackedWeightAllocatorMode::LegacyAlignedAlloc) &&
+        config_.packed_weight_allocator_mode != static_cast<int>(PackedWeightAllocatorMode::MmapSlab)) {
+      throw std::invalid_argument("Unsupported packed_weight_allocator_mode: " +
+                                  std::to_string(config_.packed_weight_allocator_mode));
+    }
+
+    const size_t gate_req = buffer_b_required_size(config_.intermediate_size, config_.hidden_size);
+    const size_t up_req = buffer_b_required_size(config_.intermediate_size, config_.hidden_size);
+    const size_t down_req = buffer_b_required_size(config_.hidden_size, config_.intermediate_size);
+
+    if (config_.packed_weight_allocator_mode == static_cast<int>(PackedWeightAllocatorMode::MmapSlab)) {
+      const size_t gate_aligned = MmapSlabOwner::align_up_checked(gate_req, MmapSlabOwner::kAlign);
+      const size_t up_aligned = MmapSlabOwner::align_up_checked(up_req, MmapSlabOwner::kAlign);
+      const size_t down_aligned = MmapSlabOwner::align_up_checked(down_req, MmapSlabOwner::kAlign);
+      const size_t per_expert = MmapSlabOwner::add_checked(MmapSlabOwner::add_checked(gate_aligned, up_aligned), down_aligned);
+      const size_t total_slab_bytes = MmapSlabOwner::mul_checked(per_expert, static_cast<size_t>(config_.expert_num));
+      packed_weight_mmap_slab_.allocate(total_slab_bytes);
+      packed_weight_owner_generation_ = packed_weight_mmap_slab_.generation;
+    } else {
+      packed_weight_owner_generation_ = next_packed_weight_owner_generation();
+    }
+
     for (size_t i = 0; i < config_.expert_num; i++) {
       gate_up_ba_.push_back(make_buffer_a(config_.max_len, config_.hidden_size, nullptr));
       gate_bc_.push_back(make_buffer_c(config_.max_len, config_.intermediate_size, nullptr));
@@ -148,16 +300,19 @@ class AMX_MOE_BASE {
       down_ba_.push_back(make_buffer_a(config_.max_len, config_.intermediate_size, nullptr));
       down_bc_.push_back(make_buffer_c(config_.max_len, config_.hidden_size, nullptr));
 
-      void* gate_bb_ptr =
-          allocate_weight_buffer(buffer_b_required_size(config_.intermediate_size, config_.hidden_size));
+      void* gate_bb_ptr = allocate_weight_buffer(gate_req);
       gate_bb_.push_back(make_buffer_b(config_.intermediate_size, config_.hidden_size, gate_bb_ptr));
 
-      void* up_bb_ptr = allocate_weight_buffer(buffer_b_required_size(config_.intermediate_size, config_.hidden_size));
+      void* up_bb_ptr = allocate_weight_buffer(up_req);
       up_bb_.push_back(make_buffer_b(config_.intermediate_size, config_.hidden_size, up_bb_ptr));
 
-      void* down_bb_ptr =
-          allocate_weight_buffer(buffer_b_required_size(config_.hidden_size, config_.intermediate_size));
+      void* down_bb_ptr = allocate_weight_buffer(down_req);
       down_bb_.push_back(make_buffer_b(config_.hidden_size, config_.intermediate_size, down_bb_ptr));
+    }
+
+    if (config_.packed_weight_allocator_mode == static_cast<int>(PackedWeightAllocatorMode::MmapSlab) &&
+        packed_weight_mmap_slab_.cursor != packed_weight_mmap_slab_.logical_bytes) {
+      throw std::logic_error("PackedWeightMmapSlab: cursor mismatch after BufferB carving");
     }
     // TODO: need update to all *.hpp
     // (config_.expert_num * T::M_STEP) in pool_count_ is to ensure padding for each experts.

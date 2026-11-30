@@ -146,6 +146,89 @@ def wait_actor_round(proc, proof, timeout=7200):
         time.sleep(.2)
 
 
+def release_actor_compute(actor_proc, out, current, *, batch_index, step, actor_end,
+                          checkpoint, manifest_sha, plan, model_only, final_round, timeout=300):
+    """Post-publication versioned handshake: authorize Actor BF16 retirement (or noop) and wait for all-rank ACKs."""
+    started = time.monotonic()
+    actor_world = plan["actor"]["world_size"]
+    index = json.loads((checkpoint / "kt_full_experts.index.json").read_text())
+    expected_layers = len(index.get("layers", {}))
+    if plan["actor"]["stream_cpu_expert_publication"] and model_only:
+        publication_nonce = index.get("nonce")
+        if not isinstance(publication_nonce, str) or not publication_nonce:
+            raise RuntimeError(f"Missing projection stream nonce in {checkpoint / 'kt_full_experts.index.json'}")
+    else:
+        publication_nonce = f"disk-{manifest_sha[:32]}"
+
+    action = "retire" if plan["actor"]["retire_actor_bf16_compute_copy"] else "noop"
+    request = dict(
+        run_id=str(out),
+        batch=batch_index + 1,
+        round_step=step,
+        policy_version=f"v{actor_end}",
+        actor_step=actor_end,
+        publication_nonce=publication_nonce,
+        manifest_sha256=manifest_sha,
+        action=action,
+        final_round=bool(final_round),
+        time_unix_ns=time.time_ns(),
+    )
+    request_path = current / f"actor-release-compute-v{actor_end}.json"
+    save(request_path, request)
+
+    ack_paths = [current / "actor" / f"release-compute-ack-v{actor_end}-rank{rank}.json"
+                 for rank in range(actor_world)]
+    deadline = time.monotonic() + timeout
+    while not all(path.is_file() for path in ack_paths):
+        if actor_proc.poll() is not None:
+            if actor_proc.returncode == 0 and all(path.is_file() for path in ack_paths):
+                break
+            raise RuntimeError(
+                f"Resident Actor exited {actor_proc.returncode} before writing all release-compute ACKs for v{actor_end}"
+            )
+        if time.monotonic() >= deadline:
+            missing = [p.name for p in ack_paths if not p.is_file()]
+            raise TimeoutError(f"Timed out waiting for Actor release-compute ACKs for v{actor_end}: {missing}")
+        time.sleep(0.05)
+
+    acks = []
+    for rank, path in enumerate(ack_paths):
+        ack = json.loads(path.read_text())
+        if (ack.get("status") != "ok"
+                or ack.get("rank") != rank
+                or ack.get("round_step") != step
+                or ack.get("actor_step") != actor_end
+                or ack.get("policy_version") != f"v{actor_end}"
+                or ack.get("publication_nonce") != publication_nonce
+                or ack.get("manifest_sha256") != manifest_sha
+                or ack.get("action") != action):
+            raise RuntimeError(f"Invalid Actor release-compute ACK on rank {rank} for v{actor_end}: {ack}")
+        if rank == 0:
+            if action == "retire":
+                if (ack.get("retired_layers") != expected_layers
+                        or ack.get("retired_storage_bytes", 0) <= 0
+                        or ack.get("post_storage_bytes") != 0):
+                    raise RuntimeError(f"Incomplete Actor BF16 retirement reported on rank 0 for v{actor_end}: {ack}")
+            else:
+                if ack.get("retired_layers") != 0 or ack.get("retired_storage_bytes") != 0:
+                    raise RuntimeError(f"Unexpected BF16 retirement reported under action='noop' for v{actor_end}: {ack}")
+        acks.append(ack)
+
+    summary = dict(
+        policy_version=f"v{actor_end}",
+        round_step=step,
+        actor_step=actor_end,
+        action=action,
+        publication_nonce=publication_nonce,
+        manifest_sha256=manifest_sha,
+        expected_layers=expected_layers,
+        seconds=time.monotonic() - started,
+        acks=acks,
+    )
+    save(current / f"release-compute-verified-v{actor_end}.json", summary)
+    return summary
+
+
 def drain_rollout(client,folder,label):
     deadline=time.monotonic()+120
     attempts=0
@@ -483,9 +566,6 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                                     (current/'actor').mkdir()
                                     save(current/'actor-ready.json',dict(step=step))
                                 wait_actor_round(actor_proc,current/'actor/accepted.json')
-                                stream_pending = plan['actor']['stream_cpu_expert_publication'] and model_only
-                                if step == steps and not stream_pending and actor_proc.wait(timeout=120) != 0:
-                                    raise RuntimeError(f"Resident Actor exited {actor_proc.returncode}")
                             else:
                                 run_worker(current,'actor',args,runtime=runtime,gpu=True,allowed=(pgid,))
                         actor_proof=json.loads((current/'actor/accepted.json').read_text())
@@ -538,10 +618,22 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                             save(current/'publication-failed.json',dict(time_unix_ns=time.time_ns(),policy_step=step,
                                 checkpoint=str(checkpoint),error=str(exc),action='stop owned rollout; forbid next generation',
                                 rank_failures=[json.loads(p.read_text()) for p in (out/'service').glob('publication-failed-rank*.json')]))
+                            if resident_actor and actor_proc is not None and actor_proc.poll() is None:
+                                save(out/'actor-stop.json', dict(step=step, reason='publication_failed', error=str(exc)))
                             raise
-                        if resident_actor and step == steps and plan['actor']['stream_cpu_expert_publication'] and model_only:
-                            if actor_proc.wait(timeout=120) != 0:
-                                raise RuntimeError('Actor did not finish the complete projection publication')
+                        if resident_actor:
+                            with phase(current, 'release_actor_compute'):
+                                release_actor_compute(
+                                    actor_proc, out, current,
+                                    batch_index=batch_index, step=step, actor_end=actor_end,
+                                    checkpoint=checkpoint, manifest_sha=manifest_sha,
+                                    plan=plan, model_only=model_only, final_round=(step == steps),
+                                )
+                            if step == steps:
+                                if actor_proc.wait(timeout=120) != 0:
+                                    raise RuntimeError(
+                                        f'Resident Actor exited {actor_proc.returncode} after final post-publication handshake'
+                                    )
                         save(current/'accepted.json',dict(updates=updates_per_round,output_tokens=tokens,generated_policy=policy,published_policy=f'v{actor_end}'))
                         from .metrics import batch_metrics
                         with (out/"metrics.jsonl").open("a") as log:

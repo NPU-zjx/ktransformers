@@ -264,6 +264,44 @@ class MOEBindings {
   };
 };
 
+static py::dict packed_weight_allocator_stats_to_pydict(int layer_idx, int configured_mode,
+                                                        const std::vector<PackedWeightAllocatorStats>& parts) {
+  auto mode_name = [](int mode) -> const char* {
+    if (mode == static_cast<int>(PackedWeightAllocatorMode::MmapSlab)) return "mmap_slab";
+    if (mode == static_cast<int>(PackedWeightAllocatorMode::LegacyAlignedAlloc)) return "legacy";
+    return "unknown";
+  };
+  py::list part_list;
+  size_t total_logical_bytes = 0;
+  size_t total_mapped_bytes = 0;
+  bool all_mmap_active = !parts.empty();
+  for (const auto& part : parts) {
+    py::dict d;
+    d["tp_part_idx"] = part.tp_part_idx;
+    d["allocator_mode"] = mode_name(part.allocator_mode);
+    d["allocator_mode_id"] = part.allocator_mode;
+    d["owner_generation"] = part.owner_generation;
+    d["logical_bytes"] = part.logical_bytes;
+    d["mapped_bytes"] = part.mapped_bytes;
+    d["base_addr"] = part.base_addr;
+    d["mmap_active"] = part.mmap_active;
+    total_logical_bytes += part.logical_bytes;
+    total_mapped_bytes += part.mapped_bytes;
+    all_mmap_active = all_mmap_active && part.mmap_active;
+    part_list.append(std::move(d));
+  }
+  py::dict out;
+  out["layer_idx"] = layer_idx;
+  out["tp_count"] = static_cast<int>(parts.size());
+  out["allocator_mode"] = mode_name(configured_mode);
+  out["allocator_mode_id"] = configured_mode;
+  out["total_logical_bytes"] = total_logical_bytes;
+  out["total_mapped_bytes"] = total_mapped_bytes;
+  out["all_mmap_active"] = all_mmap_active;
+  out["parts"] = std::move(part_list);
+  return out;
+}
+
 #if defined(__x86_64__)
 template <class T>
 class MOESFTBindings {
@@ -454,6 +492,11 @@ void bind_moe_sft_module(py::module_& moe_module, const char* name) {
       // After calling this, call load_weights_task() to re-quantize BF16->AMX
       .def("set_base_weight_pointers", [](MoeClass& self, intptr_t gate, intptr_t up, intptr_t down) {
         self.set_base_weight_pointers((void*)gate, (void*)up, (void*)down);
+      })
+      .def("packed_weight_allocator_stats", [](const MoeClass& self) {
+        return packed_weight_allocator_stats_to_pydict(self.config.layer_idx,
+                                                       self.config.packed_weight_allocator_mode,
+                                                       self.packed_weight_allocator_stats());
       });
 }
 #endif  // defined(__x86_64__)
@@ -503,6 +546,14 @@ void bind_moe_module(py::module_& moe_module, const char* name) {
 
   if constexpr (requires { MoeClass::implementation_revision(); }) {
     moe_cls.def_static("implementation_revision", &MoeClass::implementation_revision);
+  }
+
+  if constexpr (requires(const MoeClass& instance) { instance.packed_weight_allocator_stats(); }) {
+    moe_cls.def("packed_weight_allocator_stats", [](const MoeClass& self) {
+      return packed_weight_allocator_stats_to_pydict(self.config.layer_idx,
+                                                     self.config.packed_weight_allocator_mode,
+                                                     self.packed_weight_allocator_stats());
+    });
   }
 
   // Bind write_weight_scale_to_buffer_task for MoE types that support it
@@ -951,6 +1002,7 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       // V4-Flash 2604B SwiGLU clamp limit (0.0 = disabled). See common.hpp.
       .def_readwrite("swiglu_limit", &GeneralMOEConfig::swiglu_limit)
       .def_readwrite("swiglu_alpha", &GeneralMOEConfig::swiglu_alpha)
+      .def_readwrite("packed_weight_allocator_mode", &GeneralMOEConfig::packed_weight_allocator_mode)
 
       ;
 

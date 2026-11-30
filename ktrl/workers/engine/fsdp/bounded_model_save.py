@@ -43,6 +43,10 @@ def save_bounded_model(model, output, *, rank_chunk_bytes=16*2**20, reclaim=True
     """
     if type(rank_chunk_bytes) is not int or not 0 < rank_chunk_bytes <= 16*2**20:
         raise ValueError('Rank model-save chunk must be positive and at most 16 MiB')
+    for layer in getattr(model, '_kt_wrappers', ()):
+        backend = getattr(layer, 'wrapper', None)
+        if backend is not None and getattr(backend, '_bf16_compute_retired', False):
+            raise RuntimeError('Refusing bounded model save while Actor CPU BF16 compute copy is retired')
     output = Path(output)
     rank, world = dist.get_rank(), dist.get_world_size()
     started = time.monotonic()

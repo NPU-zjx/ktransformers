@@ -405,6 +405,17 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
             "kt_force_fused_expert_lora is incompatible with SkipLoRA backends"
         )
     requested_num_gpu_experts = int(getattr(cfg, "kt_num_gpu_experts", 0) or 0)
+    packed_weight_allocator = getattr(cfg, "kt_packed_weight_allocator", None) or "legacy"
+    if not isinstance(packed_weight_allocator, str) or packed_weight_allocator not in {"legacy", "mmap_slab"}:
+        raise KTAMXConfigError(
+            f"kt_packed_weight_allocator must be 'legacy' or 'mmap_slab', got {packed_weight_allocator!r}"
+        )
+    if packed_weight_allocator == "mmap_slab":
+        if kt_method != "AMXBF16_SFT" or not full_weight_grad or lora_rank != 0 or requested_num_gpu_experts != 0:
+            raise KTAMXConfigError(
+                "kt_packed_weight_allocator='mmap_slab' requires pure CPU AMXBF16_SFT full training "
+                "(full_weight_grad=True, lora_rank=0, kt_num_gpu_experts=0)"
+            )
     expert_weight_format = getattr(cfg, "kt_expert_weight_format", None)
     if expert_weight_format == "int8":
         if kt_method != "INT8_SFT":
@@ -958,6 +969,7 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
                     if expert_weight_format in {"mxfp4", "rawint4"}
                     else 0.0,
                     full_weight_grad=full_weight_grad,
+                    packed_weight_allocator=packed_weight_allocator,
                 )
             except BaseException as exc:
                 try:
@@ -1046,6 +1058,11 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
                         up_proj=wrapper.up_proj if wrapper.up_proj is not None else up_proj,
                         down_proj=wrapper.down_proj if wrapper.down_proj is not None else down_proj,
                     )
+                    # Clear raw loading aliases so gate_proj_buf/up_proj_buf/down_proj_buf
+                    # are the sole Python owners of BF16 compute storage.
+                    wrapper.gate_proj = None
+                    wrapper.up_proj = None
+                    wrapper.down_proj = None
                 else:
                     wrapper.gate_proj = None
                     wrapper.up_proj = None
