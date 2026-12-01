@@ -18,9 +18,11 @@ from kt_kernel.sft import get_kt_named_trainable_params, get_kt_rank_local_param
 from kt_kernel.sft.profiler import collect_kt_sft_profile
 
 from ktrl.configs.recipe import architecture_spec, load_plan
+from ktrl.trainer.cpu_thread_scope import cpu_intraop_threads
 from ktrl.trainer.grpo import policy_loss_sum, select_old_logp, token_tis_weights
-from ktrl.trainer.gradient_audit import watch_loss_scale, gradient_snapshot, verify_clip
+from ktrl.trainer.gradient_audit import watch_loss_scale, gradient_snapshot, verify_clip, verify_clip_sampled
 from ktrl.trainer.master_adamw import MasterAdamW
+from ktrl.trainer.update_profile import UpdateStepProfiler
 from . import checkpoint_context
 from .cpu_residency import (
     transition_bf16_compute,
@@ -233,12 +235,20 @@ class Evidence(TrainerCallback):
     def on_step_begin(self, args, state, control, **kwargs):
         self.trainer.scale_checks = 0
         self.trainer.clip_audit_passed = False
+        self.trainer.clip_contract_verified = False
+        self.trainer.clip_audit_mode = None
+        self.trainer.clip_full_audit_performed = False
         self.trainer.step_seen = []
+        if getattr(self.trainer, "update_profiler", None) is not None:
+            self.trainer.update_profiler.reset()
         control.should_save = False
 
     def on_pre_optimizer_step(self, args, state, control, optimizer, **kwargs):
+        pre_t0 = time.perf_counter_ns()
+        pre_c0 = time.process_time_ns()
         assert self.trainer.scale_checks == self.plan["gradient_accumulation_steps"]
-        assert self.trainer.clip_audit_passed, 'Native unified clipping was not verified'
+        assert self.trainer.clip_contract_verified, 'Native unified clipping contract was not verified'
+        sample_t0 = time.perf_counter_ns()
         self.before = []
         self.master_before = []
         for role, name, p in self.samples:
@@ -253,17 +263,35 @@ class Evidence(TrainerCallback):
             st=optimizer.state.get(p,{})
             self.master_before.append(local_tensor(st['master']).reshape(-1)[idx].float().cpu()
                                       if 'master' in st else val.clone())
+        sample_ns = time.perf_counter_ns() - sample_t0
+        json_t0 = time.perf_counter_ns()
         save(self.out / f"preoptimizer-rank{self.rank}.json",
              {"grad_norm_preclip":self.trainer.grad_norm,"lr":[float(g["lr"]) for g in optimizer.param_groups]})
+        json_ns = time.perf_counter_ns() - json_t0
+        bar_t0 = time.perf_counter_ns()
         dist.barrier()
         if self.rank == 0:
             with (self.out / f"optimizer-started-step{state.global_step + 1}.json").open("x") as f:
                 json.dump({"attempt":self.out.name, "step":int(state.global_step)+1,"time":time.time()},f)
         dist.barrier()
+        bar_ns = time.perf_counter_ns() - bar_t0
+        pre_ns = time.perf_counter_ns() - pre_t0
+        pre_cpu_ns = time.process_time_ns() - pre_c0
+        up = getattr(self.trainer, "update_profiler", None)
+        if up is not None:
+            up.set_duration("preoptimizer_callback", pre_ns, pre_cpu_ns)
+            up.meta["preoptimizer_sub_s"] = {
+                "sample_s": sample_ns / 1e9,
+                "json_s": json_ns / 1e9,
+                "barrier_s": bar_ns / 1e9,
+            }
         self._optimizer_start_ns = time.monotonic_ns()
         self.event("optimizer_start")
 
     def on_optimizer_step(self, args, state, control, optimizer, model, **kwargs):
+        post_t0 = time.perf_counter_ns()
+        post_c0 = time.process_time_ns()
+        sample_t0 = time.perf_counter_ns()
         records = []
         for (role,name,p),(idx,old,grad),master_old in zip(self.samples,self.before,self.master_before):
             flat = local_tensor(p.detach()).reshape(-1)
@@ -287,8 +315,28 @@ class Evidence(TrainerCallback):
                 master_dtype=str(st['master'].dtype) if role=='cpu_expert' else str(flat.dtype),
                 moment_dtypes={k:str(st[k].dtype) for k in ('exp_avg','exp_avg_sq')},
                 step=int(st["step"].item()),examples=examples))
+        sample_ns = time.perf_counter_ns() - sample_t0
+        json_t0 = time.perf_counter_ns()
         save(self.out / f"update-rank{self.rank}.json",records)
+        json_ns = time.perf_counter_ns() - json_t0
+        post_ns = time.perf_counter_ns() - post_t0
+        post_cpu_ns = time.process_time_ns() - post_c0
         self.event("optimizer_return")
+        up = getattr(self.trainer, "update_profiler", None)
+        if up is not None:
+            up.set_duration("postoptimizer_callback", post_ns, post_cpu_ns)
+            up.meta["postoptimizer_sub_s"] = {
+                "sample_s": sample_ns / 1e9,
+                "json_s": json_ns / 1e9,
+            }
+            up.finalize_and_record(
+                self.out / f"update-profile-rank{self.rank}.jsonl",
+                optimizer=optimizer,
+                cpu_parameters=self.cpu_parameters,
+                optimizer_step=int(state.global_step) + 1,
+                grad_norm=getattr(self.trainer, "grad_norm", None),
+                is_cold_init=bool(up.meta.get("is_cold_state_init", False)),
+            )
         tb = getattr(self.trainer, "train_breakdown", None)
         if tb is not None and getattr(self, "_optimizer_start_ns", None) is not None:
             tb.record_optimizer_step(
@@ -637,21 +685,44 @@ class GRPOTrainer(BF16AccumulationTrainerMixin, Trainer):
 
     def create_optimizer(self,model=None):
         if self.optimizer is None:
+            uopt = self.evidence.plan["actor"]["update_optimization"]
             self.optimizer_cls_and_kwargs=(MasterAdamW,dict(lr=self.args.learning_rate,
                 betas=(self.args.adam_beta1,self.args.adam_beta2),eps=self.args.adam_epsilon,
                 cpu_parameters=getattr(self,'_kt_rank_local_optimizer_parameters',()),
-                cpu_threads=self.evidence.plan["actor"]["kt_config"]["kt_num_threads"]))
+                cpu_threads=uopt["optimizer_threads"],
+                cpu_optimizer_backend=uopt["cpu_optimizer_backend"],
+                compute_copy_audit_mode=uopt["compute_copy_audit_mode"],
+                audit_sample_elements=uopt["audit_sample_elements"],
+                reuse_grad_cast_buffer=uopt["reuse_grad_cast_buffer"],
+                update_profiler=getattr(self, "update_profiler", None)))
         return super().create_optimizer(model)
 
     def __init__(self, dataset, evidence, *, rollout_correction, **kwargs):
         self.evidence, self.seen = evidence, []
         self.rollout_correction = rollout_correction
+        uopt = evidence.plan["actor"]["update_optimization"]
+        self.update_profiler = (
+            UpdateStepProfiler(
+                rank=evidence.rank,
+                clip_threads=uopt["clip_threads"],
+                optimizer_threads=uopt["optimizer_threads"],
+                cpu_optimizer_backend=uopt["cpu_optimizer_backend"],
+                clip_audit_mode=uopt["clip_audit_mode"],
+                compute_copy_audit_mode=uopt["compute_copy_audit_mode"],
+                reuse_grad_cast_buffer=uopt["reuse_grad_cast_buffer"],
+            )
+            if uopt["profile_update"]
+            else None
+        )
         super().__init__(train_dataset=dataset, callbacks=[evidence], **kwargs)
         self.gradient_accumulation_dtype = evidence.plan['actor']['gradient_accumulation_dtype']
         self.model_accepts_loss_kwargs = False
         self.grad_norm = None
         self.scale_checks = 0
         self.clip_audit_passed = False
+        self.clip_contract_verified = False
+        self.clip_audit_mode = None
+        self.clip_full_audit_performed = False
 
     def _get_train_sampler(self, train_dataset=None):
         # One shared global schedule, sharded by native Accelerate across ranks.
@@ -774,23 +845,83 @@ class GRPOTrainer(BF16AccumulationTrainerMixin, Trainer):
 
     def _clip_grad_norm(self, model):
         # Synchronous audit before native clipping, not the post-clip callback.
+        outer_t0 = time.perf_counter_ns()
+        outer_c0 = time.process_time_ns()
+        sync_t0 = time.perf_counter_ns()
         torch.cuda.synchronize()
+        sync_ns = time.perf_counter_ns() - sync_t0
+
+        uopt = self.evidence.plan["actor"]["update_optimization"]
+        clip_mode = uopt["clip_audit_mode"]
+        sample_elems = uopt["audit_sample_elements"]
         owned = self.evidence.cpu_parameters
-        names = {id(p):n for n,p in model.named_parameters()}
-        names.update({id(p):n for n,p in owned})
-        parameters = [(names.get(id(p),f'optimizer-{i}-{j}'),p)
-            for i,g in enumerate(self.optimizer.param_groups) for j,p in enumerate(g['params'])]
-        local_sum, rows = gradient_snapshot(parameters,{id(p) for _,p in owned},dist.get_rank())
-        total = torch.tensor(local_sum,dtype=torch.float64,device=torch.cuda.current_device())
-        dist.all_reduce(total)
-        expected_norm = total.sqrt().item()
-        value = super()._clip_grad_norm(model)
-        self.grad_norm = float(value.item())
-        if not 0 <= self.grad_norm < float("inf"):
-            raise RuntimeError(f"invalid full gradient norm: {self.grad_norm}")
-        proof = verify_clip(rows,expected_norm,self.grad_norm,self.args.max_grad_norm)
-        save(self.evidence.out/f'joint-clip-rank{dist.get_rank()}.json',proof)
-        self.clip_audit_passed = True
+        clip_threads = uopt["clip_threads"] if owned else None
+
+        struct_t0 = time.perf_counter_ns()
+        names = {id(p): n for n, p in model.named_parameters()}
+        names.update({id(p): n for n, p in owned})
+        parameters = [(names.get(id(p), f'optimizer-{i}-{j}'), p)
+                      for i, g in enumerate(self.optimizer.param_groups) for j, p in enumerate(g['params'])]
+        struct_ns = time.perf_counter_ns() - struct_t0
+
+        snap_ns = 0
+        coll_ns = 0
+        native_ns = 0
+        post_ns = 0
+        native_cpu_ns = 0
+        with cpu_intraop_threads(clip_threads) as thread_info:
+            snap_t0 = time.perf_counter_ns()
+            local_sum, rows = gradient_snapshot(
+                parameters, {id(p) for _, p in owned}, dist.get_rank(),
+                mode=clip_mode, sample_elements=sample_elems,
+            )
+            snap_ns = time.perf_counter_ns() - snap_t0
+
+            expected_norm = None
+            if clip_mode == "full":
+                coll_t0 = time.perf_counter_ns()
+                total = torch.tensor(local_sum, dtype=torch.float64, device=torch.cuda.current_device())
+                dist.all_reduce(total)
+                expected_norm = total.sqrt().item()
+                coll_ns = time.perf_counter_ns() - coll_t0
+
+            nat_t0 = time.perf_counter_ns()
+            nat_c0 = time.process_time_ns()
+            value = super()._clip_grad_norm(model)
+            native_ns = time.perf_counter_ns() - nat_t0
+            native_cpu_ns = time.process_time_ns() - nat_c0
+
+            self.grad_norm = float(value.item())
+            if not 0 <= self.grad_norm < float("inf"):
+                raise RuntimeError(f"invalid full gradient norm: {self.grad_norm}")
+
+            post_t0 = time.perf_counter_ns()
+            if clip_mode == "full":
+                proof = verify_clip(rows, expected_norm, self.grad_norm, self.args.max_grad_norm)
+            else:
+                proof = verify_clip_sampled(rows, self.grad_norm, self.args.max_grad_norm)
+            proof["clip_threads_active"] = thread_info["active_threads"]
+            save(self.evidence.out / f'joint-clip-rank{dist.get_rank()}.json', proof)
+            post_ns = time.perf_counter_ns() - post_t0
+
+        self.clip_audit_mode = clip_mode
+        self.clip_full_audit_performed = (clip_mode == "full")
+        self.clip_contract_verified = True
+        self.clip_audit_passed = (clip_mode == "full")
+
+        outer_ns = time.perf_counter_ns() - outer_t0
+        outer_cpu_ns = time.process_time_ns() - outer_c0
+        up = getattr(self, "update_profiler", None)
+        if up is not None:
+            up.set_duration("clip_outer", outer_ns, outer_cpu_ns)
+            up.set_duration("clip_sync", sync_ns)
+            up.set_duration("clip_structure_check", struct_ns)
+            up.set_duration("clip_audit_snapshot", snap_ns)
+            up.set_duration("clip_audit_collective", coll_ns)
+            up.set_duration("clip_native", native_ns, native_cpu_ns)
+            up.set_duration("clip_postcheck", post_ns)
+            up.meta["clip_threads_active"] = thread_info["active_threads"]
+            up.meta["clip_threads_previous"] = thread_info["previous_threads"]
         return value
 
 
