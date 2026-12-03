@@ -15,7 +15,7 @@ from ktrl.configs.recipe import architecture_spec, load_plan
 from ktrl.trainer.grpo import policy_loss_sum
 from .actor_update import TokenLogProbs
 from . import checkpoint_context
-from .gradient_accumulation import BF16AccumulationTrainerMixin
+from .gradient_accumulation import GradientAccumulationTrainerMixin
 
 LAYERS={0,10,20,30,39}
 EXPERTS=[0,7,63,127,255]
@@ -159,7 +159,7 @@ def main(config,rows_file,out,backend,trace=False,fp32_expert_accum=False,no_che
                     gpu_expert_accumulation='float32' if fp32_expert_accum else 'native')))
             raise Captured()
 
-    class Probe(BF16AccumulationTrainerMixin, Trainer):
+    class Probe(GradientAccumulationTrainerMixin, Trainer):
         def compute_loss(self,model,inputs,**kwargs):
             ids=inputs['input_ids']
             logits=model(input_ids=ids,use_cache=False,logits_to_keep=n+1).logits[0,:-1]
@@ -167,6 +167,10 @@ def main(config,rows_file,out,backend,trace=False,fp32_expert_accum=False,no_che
             if trace and rank==0:torch.save(logp.detach().cpu(),out/'logp.pt')
             return policy_loss_sum(logp,logp.detach(),torch.tensor(1.,device=logp.device),torch.ones_like(logp,dtype=torch.bool))/n
 
+    dtype = getattr(torch, plan['actor']['gpu_shard_dtype'])
+    for parameter in model.parameters():
+        if parameter.requires_grad and parameter.numel() and (backend == 'gpu' or parameter.device.type == 'cuda'):
+            parameter.data = parameter.data.to(dtype)
     trainer=Probe(model=model,args=args,train_dataset=[{'input_ids':tokens} for _ in range(dist.get_world_size())],
         data_collator=lambda batch:{'input_ids':torch.tensor([batch[0]['input_ids']])},callbacks=[Check()])
     trainer.model_accepts_loss_kwargs=False

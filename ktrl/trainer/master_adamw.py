@@ -1,4 +1,4 @@
-"""FP32 optimizer masters for native KT BF16 CPU buffers; GPU AdamW stays native."""
+"""AdamW with configurable persistent weights and moments for KT and FSDP2."""
 import math
 import time
 import torch
@@ -6,6 +6,10 @@ from torch.optim import AdamW
 from torch.optim._functional import adamw
 
 from ktrl.trainer.cpu_thread_scope import cpu_intraop_threads
+
+
+def _local(tensor):
+    return tensor.to_local() if hasattr(tensor, "to_local") else tensor
 
 
 def _normalize_cpu_step(value):
@@ -88,6 +92,8 @@ class MasterAdamW(AdamW):
                  compute_copy_audit_mode='full',
                  audit_sample_elements=64,
                  reuse_grad_cast_buffer=False,
+                 gpu_keep_fp32_master=True, cpu_keep_fp32_master=True,
+                 gpu_adam_state_dtype=torch.float32, cpu_adam_state_dtype=torch.float32,
                  update_profiler=None,
                  **kwargs):
         if cpu_threads is not None and (type(cpu_threads) is not int or not 1 <= cpu_threads <= 256):
@@ -107,6 +113,11 @@ class MasterAdamW(AdamW):
         self.compute_copy_audit_mode = compute_copy_audit_mode
         self.audit_sample_elements = audit_sample_elements
         self.reuse_grad_cast_buffer = reuse_grad_cast_buffer
+        for dtype in (gpu_adam_state_dtype, cpu_adam_state_dtype):
+            if dtype not in (torch.float32, torch.bfloat16):
+                raise ValueError(f"Unsupported Adam state dtype: {dtype}")
+        self.gpu_precision = (gpu_keep_fp32_master, gpu_adam_state_dtype)
+        self.cpu_precision = (cpu_keep_fp32_master, cpu_adam_state_dtype)
         self.update_profiler = update_profiler
 
         if self.cpu_optimizer_backend == 'torch_fused':
@@ -120,6 +131,53 @@ class MasterAdamW(AdamW):
         for g in self.param_groups:
             assert not g['amsgrad'] and not g['maximize'] and not g['capturable'] and not g['differentiable']
 
+    def _precision(self, p):
+        return self.cpu_precision if id(p) in self.cpu_ids else self.gpu_precision
+
+    def _check_state(self, p, state):
+        keep_master, moment_dtype = self._precision(p)
+        expected = {"exp_avg": moment_dtype, "exp_avg_sq": moment_dtype}
+        if keep_master and p.dtype != torch.float32:
+            expected["master"] = torch.float32
+        if ("master" in state) != ("master" in expected):
+            raise ValueError("legacy or incompatible optimizer state for the requested fp32 master mode")
+        for key, dtype in expected.items():
+            slot = state.get(key)
+            if not torch.is_tensor(slot) or slot.shape != p.shape or slot.dtype != dtype:
+                raise ValueError(f"Invalid optimizer {key}: expected shape {tuple(p.shape)} and {dtype}")
+
+    def _step_blocks(self, group, p, grad, *, fused=False):
+        """Use bounded FP32 update scratch, including for BF16 weights and moments."""
+        keep_master, moment_dtype = self._precision(p)
+        state = self.state[p]
+        if not state:
+            state.update(step=torch.tensor(0.0), exp_avg=torch.zeros_like(p, dtype=moment_dtype),
+                         exp_avg_sq=torch.zeros_like(p, dtype=moment_dtype))
+            if keep_master and p.dtype != torch.float32:
+                state["master"] = p.detach().to(torch.float32, copy=True)
+        self._check_state(p, state)
+        weight = _local(state.get("master", p)).view(-1)
+        model_weight = _local(p).view(-1)
+        gradient = _local(grad).view(-1)
+        m = _local(state["exp_avg"]).view(-1)
+        v = _local(state["exp_avg_sq"]).view(-1)
+        for start in range(0, weight.numel(), 262144):
+            span = slice(start, start + 262144)
+            w32, m32, v32 = weight[span].float(), m[span].float(), v[span].float()
+            adamw([w32], [gradient[span].float()], [m32], [v32], [], [state["step"].clone()],
+                  foreach=False, capturable=False, differentiable=False, fused=fused,
+                  amsgrad=False, beta1=group["betas"][0], beta2=group["betas"][1],
+                  lr=group["lr"], weight_decay=group["weight_decay"], eps=group["eps"],
+                  maximize=False)
+            if weight.dtype != torch.float32:
+                weight[span].copy_(w32)
+            if m.dtype != torch.float32:
+                m[span].copy_(m32)
+                v[span].copy_(v32)
+            if "master" in state:
+                model_weight[span].copy_(w32)
+        state["step"].add_(1)
+
     @torch.no_grad()
     def step(self, closure=None):
         if closure is not None:
@@ -128,6 +186,9 @@ class MasterAdamW(AdamW):
         opt_cpu0 = time.process_time_ns()
 
         owned = [(g, p, p.grad) for g in self.param_groups for p in g['params'] if id(p) in self.cpu_ids]
+        gpu_custom = [(g, p, p.grad) for g in self.param_groups for p in g['params']
+                      if id(p) not in self.cpu_ids and p.grad is not None
+                      and (p.dtype != torch.float32 or self.gpu_precision[1] != torch.float32)]
         for _, p, grad in owned:
             if getattr(p, '_ktrl_bf16_compute_retired', False):
                 raise RuntimeError('MasterAdamW.step() refused: CPU BF16 compute copy is retired; restore before stepping')
@@ -136,9 +197,7 @@ class MasterAdamW(AdamW):
                 if 'master' in st and tuple(p.shape) != tuple(st['master'].shape):
                     raise RuntimeError('MasterAdamW.step() refused: CPU BF16 compute shape differs from FP32 master')
                 if grad is not None:
-                    for key in ('master', 'exp_avg', 'exp_avg_sq'):
-                        if key not in st or not torch.is_tensor(st[key]) or st[key].dtype != torch.float32 or st[key].device.type != 'cpu':
-                            raise RuntimeError(f'MasterAdamW.step() refused: invalid CPU optimizer {key} state')
+                    self._check_state(p, st)
                     if 'step' not in st or not torch.is_tensor(st['step']) or st['step'].device.type != 'cpu':
                         raise RuntimeError('MasterAdamW.step() refused: invalid CPU optimizer step state')
                     _normalize_cpu_step(st['step'])
@@ -148,12 +207,14 @@ class MasterAdamW(AdamW):
         gpu_t0 = time.perf_counter_ns()
         gpu_c0 = time.process_time_ns()
         try:
-            for _, p, _ in owned:
+            for _, p, _ in owned + gpu_custom:
                 p.grad = None
             result = super().step()
         finally:
-            for _, p, grad in owned:
+            for _, p, grad in owned + gpu_custom:
                 p.grad = grad
+        for group, p, grad in gpu_custom:
+            self._step_blocks(group, p, grad)
         gpu_wall_ns = time.perf_counter_ns() - gpu_t0
         gpu_cpu_ns = time.process_time_ns() - gpu_c0
 
@@ -170,7 +231,8 @@ class MasterAdamW(AdamW):
             with cpu_intraop_threads(self.cpu_threads) as thread_info:
                 cast_staging = None
                 try:
-                    if self.reuse_grad_cast_buffer:
+                    legacy_cpu = self.cpu_precision == (True, torch.float32)
+                    if self.reuse_grad_cast_buffer and legacy_cpu:
                         max_numel = max((grad.numel() for _, _, grad in owned if grad is not None), default=0)
                         if max_numel > 0:
                             cast_t0 = time.perf_counter_ns()
@@ -181,6 +243,12 @@ class MasterAdamW(AdamW):
                         if grad is None:
                             continue
                         assert p.device.type == grad.device.type == 'cpu' and p.dtype == grad.dtype == torch.bfloat16
+                        if not legacy_cpu:
+                            core_t0 = time.perf_counter_ns()
+                            cold_init |= not bool(self.state.get(p))
+                            self._step_blocks(group, p, grad, fused=use_fused)
+                            adam_core_ns += time.perf_counter_ns() - core_t0
+                            continue
                         state = self.state[p]
                         if not state:
                             cold_init = True
@@ -258,37 +326,36 @@ class MasterAdamW(AdamW):
         return result
 
     def load_state_dict(self, state_dict):
-        # Optimizer.load_state_dict normally casts all floating state to p.dtype.
-        # Strip KT state before that cast, then restore the ORIGINAL FP32 tensors.
-        # Validate retired flags, shapes, dtypes, and BF16-vs-master parity BEFORE
-        # calling super().load_state_dict() so any rejection leaves live state intact.
-        if len(self.param_groups) != len(state_dict['param_groups']):
-            raise ValueError('loaded state dict has a different number of parameter groups')
-        cpu = []
-        sanitized = dict(state_dict, state=dict(state_dict['state']))
-        for live, saved in zip(self.param_groups, state_dict['param_groups']):
-            if len(live['params']) != len(saved['params']):
-                raise ValueError('loaded state dict contains a parameter group that does not match the size of optimizer\'s group')
-            for p, index in zip(live['params'], saved['params']):
-                if id(p) in self.cpu_ids:
-                    if getattr(p, '_ktrl_bf16_compute_retired', False):
-                        raise RuntimeError('MasterAdamW.load_state_dict() refused: CPU BF16 compute copy is retired')
-                    if index in sanitized['state']:
-                        entry = sanitized['state'][index]
-                        if entry:
-                            for key in ('master', 'exp_avg', 'exp_avg_sq'):
-                                if key not in entry or not torch.is_tensor(entry[key]) or entry[key].dtype != torch.float32:
-                                    raise ValueError('Cannot resume a legacy BF16-only expert optimizer as FP32 master')
-                                if tuple(entry[key].shape) != tuple(p.shape):
-                                    raise ValueError(f'CPU expert optimizer state {key} shape mismatch: {tuple(entry[key].shape)} != {tuple(p.shape)}')
-                            if 'step' not in entry:
-                                raise ValueError('CPU expert optimizer state missing required step entry')
-                            step_tensor = _normalize_cpu_step(entry['step'])
-                            prepared = {k: v.to('cpu') if torch.is_tensor(v) else v for k, v in entry.items()}
-                            prepared['step'] = step_tensor
-                            assert_compute_copy(p, prepared['master'])
-                            cpu.append((p, prepared))
-                            sanitized['state'][index] = {}
+        # PyTorch's default loader casts moments to parameter dtype. Keep the
+        # configured slot dtypes and validate their layout before loading.
+        if len(self.param_groups) != len(state_dict["param_groups"]):
+            raise ValueError("Loaded optimizer state has a different number of groups")
+        preserved = []
+        sanitized = dict(state_dict, state=dict(state_dict["state"]))
+        for live, saved in zip(self.param_groups, state_dict["param_groups"]):
+            if len(live["params"]) != len(saved["params"]):
+                raise ValueError("Loaded optimizer group has a different size")
+            for p, index in zip(live["params"], saved["params"]):
+                if getattr(p, "_ktrl_bf16_compute_retired", False):
+                    raise RuntimeError("Restore the CPU BF16 compute copy before loading Adam state")
+                entry = sanitized["state"].get(index)
+                if not entry:
+                    continue
+                self._check_state(p, entry)
+                if id(p) not in self.cpu_ids and p.dtype == torch.float32 and self.gpu_precision[1] == torch.float32:
+                    continue
+                prepared = {k: v.to(p.device) if torch.is_tensor(v) and k != "step" else v
+                            for k, v in entry.items()}
+                prepared["step"] = _normalize_cpu_step(_local(entry["step"]))
+                if "master" in prepared:
+                    live_flat = _local(p.detach()).view(-1)
+                    master_flat = _local(prepared["master"]).view(-1)
+                    for start in range(0, live_flat.numel(), 262144):
+                        block = slice(start, start + 262144)
+                        if not torch.equal(live_flat[block], master_flat[block].to(p.dtype)):
+                            raise RuntimeError("Compute copy differs from restored FP32 master")
+                preserved.append((p, prepared))
+                sanitized["state"][index] = {}
         super().load_state_dict(sanitized)
-        for p, prepared in cpu:
+        for p, prepared in preserved:
             self.state[p] = prepared

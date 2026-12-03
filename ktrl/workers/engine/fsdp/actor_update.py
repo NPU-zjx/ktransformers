@@ -38,7 +38,7 @@ from ktrl.weights.projection_stream import (
     get_projection_server_nonce,
     wait_projection_export,
 )
-from .gradient_accumulation import BF16AccumulationTrainerMixin
+from .gradient_accumulation import GradientAccumulationTrainerMixin
 from .residency import GPUStateParking, release_cuda_gradients, release_unused_router_weights
 from .train_breakdown import TrainBreakdownProfiler
 
@@ -192,7 +192,7 @@ class Evidence(TrainerCallback):
                 for point in record['examples']:
                     i = point['local_flat_index']
                     assert local_tensor(parameter).detach().reshape(-1)[i].item() == point['after']
-                    for key in ('exp_avg','exp_avg_sq')+ (('master',) if record['role']=='cpu_expert' else ()):
+                    for key in ('exp_avg','exp_avg_sq')+ (('master',) if 'master' in point else ()):
                         assert local_tensor(slots[key]).reshape(-1)[i].item() == point[key]
                     checked += 1
             assert checked > 0
@@ -203,7 +203,7 @@ class Evidence(TrainerCallback):
         expert_layers = len(model._kt_wrappers)
         assert expert_layers and len(cpu) == (3 * expert_layers if self.rank == 0 else 0), (self.rank, len(cpu))
         shards = [(n, p) for n, p in model.named_parameters() if hasattr(p, "to_local")]
-        assert all(p.dtype==torch.float32 for _,p in shards if p.requires_grad)
+        assert all(p.dtype == getattr(torch, self.plan['actor']['gpu_shard_dtype']) for _, p in shards if p.requires_grad)
         policy=trainer.accelerator.state.fsdp_plugin.mixed_precision_policy
         expected_reduce = getattr(torch, self.plan['actor']['mixed_precision_policy']['reduce_dtype'])
         assert policy.param_dtype==torch.bfloat16 and policy.reduce_dtype==expected_reduce
@@ -298,7 +298,7 @@ class Evidence(TrainerCallback):
             new = flat[idx].float().cpu()
             changed = (old != new) & (grad != 0)
             st = optimizer.state[p]
-            master_new=local_tensor(st['master']).reshape(-1)[idx].float().cpu() if role=='cpu_expert' else new
+            master_new=local_tensor(st['master']).reshape(-1)[idx].float().cpu() if 'master' in st else new
             master_changed=(master_new!=master_old)&(grad!=0)
             examples = []
             for k in (changed.nonzero().flatten()[:12].tolist() or list(range(min(12, len(idx))))):
@@ -307,12 +307,13 @@ class Evidence(TrainerCallback):
                     before=old[k].item(), after=new[k].item(), clipped_grad=grad[k].item(),
                     exp_avg=local_tensor(st["exp_avg"]).reshape(-1)[i].item(),
                     exp_avg_sq=local_tensor(st["exp_avg_sq"]).reshape(-1)[i].item()))
-                if role=='cpu_expert':examples[-1]['master']=st['master'].reshape(-1)[i].item()
+                if 'master' in st:
+                    examples[-1]['master'] = local_tensor(st['master']).reshape(-1)[i].item()
             records.append(dict(role=role,name=name,device=str(flat.device),dtype=str(flat.dtype),
                 local_shape=list(local_tensor(p).shape),sampled=len(idx),nonzero_gradient=int(grad.count_nonzero()),
                 changed_with_nonzero_grad=int(changed.sum()),master_changed_with_nonzero_grad=int(master_changed.sum()),
                 master_change_fraction=float(master_changed.sum()/grad.count_nonzero()) if grad.count_nonzero() else 0.0,
-                master_dtype=str(st['master'].dtype) if role=='cpu_expert' else str(flat.dtype),
+                master_dtype=str(st['master'].dtype) if 'master' in st else ('torch.float32' if p.dtype == torch.float32 else None),
                 moment_dtypes={k:str(st[k].dtype) for k in ('exp_avg','exp_avg_sq')},
                 step=int(st["step"].item()),examples=examples))
         sample_ns = time.perf_counter_ns() - sample_t0
@@ -638,7 +639,7 @@ class Evidence(TrainerCallback):
         self.event('update_direction_verified',weighted_delta_sum=total,surrogate_loss_drop=surrogate_drop)
 
 
-class GRPOTrainer(BF16AccumulationTrainerMixin, Trainer):
+class GRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
     @profiled('actor_checkpoint_export')
     def _save_checkpoint(self, model, trial):
         started = time.monotonic()
@@ -686,9 +687,14 @@ class GRPOTrainer(BF16AccumulationTrainerMixin, Trainer):
     def create_optimizer(self,model=None):
         if self.optimizer is None:
             uopt = self.evidence.plan["actor"]["update_optimization"]
+            precision = self.evidence.plan['actor']['precision']
             self.optimizer_cls_and_kwargs=(MasterAdamW,dict(lr=self.args.learning_rate,
                 betas=(self.args.adam_beta1,self.args.adam_beta2),eps=self.args.adam_epsilon,
                 cpu_parameters=getattr(self,'_kt_rank_local_optimizer_parameters',()),
+                gpu_keep_fp32_master=precision['gpu']['keep_fp32_master'],
+                cpu_keep_fp32_master=precision['cpu_expert']['keep_fp32_master'],
+                gpu_adam_state_dtype=getattr(torch, precision['gpu']['adam_state_dtype']),
+                cpu_adam_state_dtype=getattr(torch, precision['cpu_expert']['adam_state_dtype']),
                 cpu_threads=uopt["optimizer_threads"],
                 cpu_optimizer_backend=uopt["cpu_optimizer_backend"],
                 compute_copy_audit_mode=uopt["compute_copy_audit_mode"],
@@ -840,7 +846,7 @@ class GRPOTrainer(BF16AccumulationTrainerMixin, Trainer):
             )
         return loss
 
-    def on_bf16_accumulation(self, snapshot, accumulator):
+    def on_gradient_accumulation(self, snapshot):
         self.evidence.event("gpu_gradient_accumulation", **snapshot)
 
     def _clip_grad_norm(self, model):
@@ -983,18 +989,18 @@ def main(config_path, batch_dir, folder, restore_from=None, resume_training=Fals
         fsdp="full_shard auto_wrap",fsdp_config={"version":2,"cpu_ram_efficient_loading":True,
            "reshard_after_forward":True,"transformer_layer_cls_to_wrap":architecture_spec(plan["model"]["architecture"])["wrap_classes"]},
         kt_config=kt)
-    master_dtype = getattr(torch,plan['actor']['nonexpert_parameter_dtype'])
+    shard_dtype = getattr(torch, plan['actor']['gpu_shard_dtype'])
     arch_spec = architecture_spec(plan['model']['architecture'])
     auto_model_cls = getattr(transformers, arch_spec['auto_model_cls'])
     model = auto_model_cls.from_pretrained(str(restore_from or plan["model"]["path"]),
-                dtype=master_dtype if restore_from else torch.bfloat16,
+                dtype=shard_dtype if restore_from else torch.bfloat16,
                 device_map={"":f"cuda:{rank}"},attn_implementation="sdpa",local_files_only=True)
     # LlamaFactory full tuning upcasts registered trainable parameters; native KT
     # owns its BF16 CPU expert buffers separately. Never upcast/migrate those buffers.
     for parameter in model.parameters():
         if parameter.requires_grad and parameter.numel():
             assert parameter.device.type=='cuda'
-            parameter.data=parameter.data.to(master_dtype)
+            parameter.data = parameter.data.to(shard_dtype)
     # A loop variable would otherwise retain the original full lm_head after
     # FSDP2 replaces module parameters with new DTensor Parameters.
     del parameter
@@ -1091,8 +1097,10 @@ def finish_round(trainer, evidence, model, *, model_only, synchronize=False, che
         for role in ("cpu_expert","gpu_router","gpu_attention"):
             assert any(x["role"]==role and x["step"]==evidence.target_step and x["examples"] for x in all_records),role
         for record in all_records:
-            assert record['master_dtype']=='torch.float32'
-            assert set(record['moment_dtypes'].values())=={'torch.float32'}
+            role = 'cpu_expert' if record['role'] == 'cpu_expert' else 'gpu'
+            mode = evidence.plan['actor']['precision'][role]
+            assert record['master_dtype'] == ('torch.float32' if mode['keep_fp32_master'] else None)
+            assert set(record['moment_dtypes'].values()) == {'torch.' + mode['adam_state_dtype']}
             # A sparse/zero-advantage minibatch can have zero gradients or
             # momentum cancellation; exact nonzero movement is diagnostic.
         for i in range(world):

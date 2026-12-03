@@ -5,16 +5,18 @@ Run with torchrun --standalone --nproc_per_node=2, not a full-model RL run.
 import argparse
 import copy
 import json
+import traceback
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+from torch.distributed.fsdp import MixedPrecisionPolicy
+from torch.utils._python_dispatch import TorchDispatchMode
 from transformers import Trainer, TrainerCallback, TrainingArguments
 from torch.utils.data import SequentialSampler
 
 from ktrl.workers.engine.fsdp.gradient_accumulation import (
-    BF16AccumulationTrainerMixin, BF16ShardAccumulator,
+    GradientAccumulationTrainerMixin,
 )
 from ktrl.trainer.master_adamw import MasterAdamW
 
@@ -41,7 +43,24 @@ def local(t):
     return t.to_local() if hasattr(t, 'to_local') else t
 
 
-class ProbeTrainer(BF16AccumulationTrainerMixin, Trainer):
+class CollectiveCastAudit(TorchDispatchMode):
+    def __init__(self):
+        self.fp32_casts = 0
+        self.reduction_dtypes = set()
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func is torch.ops.aten._to_copy.default and kwargs.get("dtype") == torch.float32:
+            if any(frame.name == "foreach_reduce" for frame in traceback.extract_stack()):
+                self.fp32_casts += 1
+        if "reduce_scatter" in str(func):
+            for arg in args:
+                tensors = arg if isinstance(arg, (list, tuple)) else (arg,)
+                self.reduction_dtypes.update(str(t.dtype) for t in tensors if torch.is_tensor(t))
+        return func(*args, **kwargs)
+
+
+class ProbeTrainer(GradientAccumulationTrainerMixin, Trainer):
     def __init__(self, *args, accumulation_dtype, **kwargs):
         super().__init__(*args, **kwargs)
         self.gradient_accumulation_dtype = accumulation_dtype
@@ -49,28 +68,43 @@ class ProbeTrainer(BF16AccumulationTrainerMixin, Trainer):
         self.observations = []
         self.backward_calls = 0
         self.before_clip = []
+        self.casts = CollectiveCastAudit()
+        self.probe_model = None
+        self.backward_dtypes = set()
 
     def _clip_grad_norm(self, model):
         self.before_clip.append(float(local(model.block.weight.grad).flatten()[0]))
         return super()._clip_grad_norm(model)
+
+    def create_optimizer(self, model=None):
+        if self.optimizer is None:
+            self.optimizer_cls_and_kwargs = (MasterAdamW, {"lr": self.args.learning_rate})
+        return super().create_optimizer(model)
 
     def _get_train_sampler(self, train_dataset=None):
         return SequentialSampler(self.train_dataset if train_dataset is None else train_dataset)
 
     def compute_loss(self, model, inputs, **kwargs):
         x = torch.full((1, 4), float(inputs['value']), device=self.args.device, dtype=torch.bfloat16)
-        return model(x).sum()
+        output = model(x)
+        assert output.dtype == torch.bfloat16
 
-    def training_step(self, *args, **kwargs):
-        result = super().training_step(*args, **kwargs)
+        def observe(grad):
+            self.backward_dtypes.add(str(grad.dtype))
+
+        output.register_hook(observe)
+        return output.sum()
+
+    def training_step(self, model, *args, **kwargs):
+        self.probe_model = model
+        with self.casts:
+            result = super().training_step(model, *args, **kwargs)
         self.backward_calls += 1
         return result
 
-    def on_bf16_accumulation(self, snapshot, accumulator):
-        buffer = next(iter(accumulator.buffers.values()))[2]
-        assert buffer.dtype == torch.bfloat16
-        assert snapshot['fp32_gradients_cleared']
-        self.observations.append(dict(snapshot, value=float(local(buffer).flatten()[0])))
+    def on_gradient_accumulation(self, snapshot):
+        grad = self.probe_model.block.weight.grad
+        self.observations.append(dict(snapshot, value=float(local(grad).flatten()[0])))
 
 
 def trainer_case(out, mode, tail=False):
@@ -94,7 +128,8 @@ def trainer_case(out, mode, tail=False):
         accelerator_config={'gradient_accumulation_kwargs': {'sync_each_batch': True}},
         fsdp='full_shard auto_wrap', fsdp_config={'version':2, 'reshard_after_forward':True,
                                                 'transformer_layer_cls_to_wrap':['TinyBlock']})
-    trainer = ProbeTrainer(model=TinyModel(), args=args, accumulation_dtype=mode,
+    model = TinyModel().to(getattr(torch, mode))
+    trainer = ProbeTrainer(model=model, args=args, accumulation_dtype=mode,
         # Four global rows -> two local microbatches per rank, per update.
         train_dataset=[{'value':v} for v in ((512.,512.,2.,2.,4.,4.) if tail else (512.,512.,2.,2.))],
         data_collator=lambda rows:rows[0], callbacks=[ClipProof()])
@@ -103,47 +138,54 @@ def trainer_case(out, mode, tail=False):
     trainer.train()
     assert trainer.backward_calls == (3 if tail else 4), trainer.backward_calls
     assert [r['adam_step'] for r in records] == [1,2]
-    assert all(abs(r['grad_after_clip'] - 0.25) < 1e-6 for r in records)
+    assert trainer.backward_dtypes == {'torch.bfloat16'}
+    assert trainer.casts.reduction_dtypes == {'torch.bfloat16'}
+    assert all(abs(r['grad_after_clip'] - 0.25) < .002 for r in records)
     if mode == 'bfloat16':
         # BF16 256+1 rounds back to 256; FP32 would retain 257.
         assert [r['value'] for r in trainer.observations] == ([256.,256.,4.] if tail else [256.,256.,256.,256.])
-        assert [r['microsteps'] for r in trainer.observations] == ([1,2,1] if tail else [1,2,1,2])
+        assert [r['optimizer_boundary'] for r in trainer.observations] == ([False,True,True] if tail else [False,True,False,True])
         assert trainer.before_clip == ([256.,4.] if tail else [256.,256.]), trainer.before_clip
-        assert not trainer.bf16_accumulator.buffers
+        assert trainer.casts.fp32_casts == 0
     else:
         assert trainer.before_clip == [257.,257.], trainer.before_clip
+        assert trainer.casts.fp32_casts > 0
     result = {'backward_calls_per_rank':trainer.backward_calls,
+              'collective_fp32_casts':trainer.casts.fp32_casts,
+              'forward_dtype':'torch.bfloat16',
+              'backward_dtypes':sorted(trainer.backward_dtypes),
+              'collective_dtypes':sorted(trainer.casts.reduction_dtypes),
               'accumulation':trainer.observations,'optimizer':records,'grad_before_clip':trainer.before_clip}
     del trainer
     return result
 
 
-def joint_restore_case(out):
+def joint_restore_case(out, *, keep_master, moments):
     rank = dist.get_rank()
     from accelerate import Accelerator, FullyShardedDataParallelPlugin
     accelerator = Accelerator(fsdp_plugin=FullyShardedDataParallelPlugin(
         fsdp_version=2, reshard_after_forward=True,
         mixed_precision_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16)),
         mixed_precision='bf16')
-    model = TinyBlock().cuda()
+    model = TinyBlock().to(device='cuda', dtype=torch.bfloat16)
     model = accelerator.prepare(model)
     p = model.weight
     cpu = torch.nn.Parameter(torch.full((4,8),.5,dtype=torch.bfloat16)) if rank == 0 else None
     owned = [cpu] if cpu is not None else []
-    optimizer = MasterAdamW([p]+owned,cpu_parameters=owned,cpu_threads=2,lr=.01,weight_decay=0.)
+    optimizer = MasterAdamW([p]+owned,cpu_parameters=owned,cpu_threads=2,lr=.01,weight_decay=0.,
+        gpu_keep_fp32_master=keep_master, cpu_keep_fp32_master=keep_master,
+        gpu_adam_state_dtype=moments, cpu_adam_state_dtype=moments)
 
     def one_update():
-        acc = BF16ShardAccumulator()
         values = []
         for value in (512.,2.):
             (model(torch.full((1,4),value,device='cuda',dtype=torch.bfloat16)).sum()/2).backward()
-            acc.collect(model.named_parameters())
-            values.append(float(local(next(iter(acc.buffers.values()))[2]).flatten()[0]))
+            assert p.grad.dtype == torch.bfloat16
+            values.append(float(local(p.grad).flatten()[0]))
             if cpu is not None:
                 addition = torch.full_like(cpu,1.)
                 cpu.grad = addition if cpu.grad is None else cpu.grad.add_(addition)
         assert values == [256.,256.]
-        acc.materialize()
         # Same native Accelerate-KT unified clipping used by the Actor.
         norm = accelerator.clip_grad_norm_([p],1.,rank_local_parameters=owned)
         expected = (16*256.**2 + 32*2.**2)**.5
@@ -153,7 +195,13 @@ def joint_restore_case(out):
         return float(norm)
 
     norm = one_update()
-    path = out/f'restore-rank{rank}.pt'
+    for parameter in [p] + owned:
+        slots = optimizer.state[parameter]
+        assert slots['exp_avg'].dtype == slots['exp_avg_sq'].dtype == moments
+        assert ('master' in slots) == keep_master
+        if keep_master:
+            assert slots['master'].dtype == torch.float32
+    path = out/f'restore-{keep_master}-{moments}-rank{rank}.pt'
     torch.save({'parameter':p.detach().clone(),'cpu':cpu.detach().clone() if cpu is not None else None,
                 'optimizer':optimizer.state_dict()},path)
     one_update()
@@ -187,7 +235,10 @@ def main():
     result={'rank':dist.get_rank(),'trainer':trainer_case(args.out,'bfloat16')}
     result['native_fp32_control']=trainer_case(args.out,'float32')
     result['partial_final_batch']=trainer_case(args.out,'bfloat16',tail=True)
-    result['joint_restore']=joint_restore_case(args.out)
+    for keep_master in (True, False):
+        for moments in (torch.float32, torch.bfloat16):
+            result[f'joint_restore_{keep_master}_{moments}'] = joint_restore_case(
+                args.out, keep_master=keep_master, moments=moments)
     result['passed']=True
     (args.out/f'verified-rank{dist.get_rank()}.json').write_text(json.dumps(result,indent=2))
     dist.barrier();dist.destroy_process_group()

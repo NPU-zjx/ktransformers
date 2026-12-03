@@ -69,7 +69,7 @@ def plan_actor(config, placement):
         "retire_cpu_gradients_during_rollout", "parking_slab_mib", "exclusive_cpu_packed_weights",
         "stream_cpu_expert_publication", "reclaim_actor_packed_pages",
         "retire_actor_bf16_compute_copy", "bf16_restore_threads", "publication",
-        "update_optimization",
+        "update_optimization", "precision",
     ))
     strategy = require(config.get("strategy", "fsdp2"), f"{label}.strategy", ("fsdp2",))
     scope = require(config.get("training_scope", "full"), f"{label}.training_scope", ("full",))
@@ -123,6 +123,22 @@ def plan_actor(config, placement):
         hash_source = "yaml" if "producer_hash_workers" in publication else "default"
     kt_num_threads = integer(config.get("kt_num_threads", 48), f"{label}.kt_num_threads")
     update_opt = plan_update_optimization(config.get("update_optimization", {}), kt_num_threads)
+    precision = fields(config.get("precision", {}), f"{label}.precision", ("gpu", "cpu_expert"))
+    modes = {}
+    for role in ("gpu", "cpu_expert"):
+        mode_label = f"{label}.precision.{role}"
+        mode = fields(precision.get(role, {}), mode_label, ("keep_fp32_master", "adam_state_dtype"))
+        modes[role] = {
+            "keep_fp32_master": _boolean(mode.get("keep_fp32_master", True), f"{mode_label}.keep_fp32_master"),
+            "adam_state_dtype": require(mode.get("adam_state_dtype", "float32"),
+                                        f"{mode_label}.adam_state_dtype", ("float32", "bfloat16")),
+        }
+    accumulation = require(config.get("gradient_accumulation_dtype", "float32"),
+                           f"{label}.gradient_accumulation_dtype", ("bfloat16", "float32"))
+    if accumulation == "float32" and not modes["gpu"]["keep_fp32_master"]:
+        raise ValueError("GPU FP32 accumulation requires keep_fp32_master=true on the native FSDP2 path")
+    if retire_bf16 and not modes["cpu_expert"]["keep_fp32_master"]:
+        raise ValueError("retire_actor_bf16_compute_copy requires a CPU expert FP32 master for restoration")
     return {
         "publication": {"producer_hash_workers": hash_workers, "producer_hash_workers_source": hash_source},
         "update_optimization": update_opt,
@@ -147,9 +163,13 @@ def plan_actor(config, placement):
         "nonexpert_parameter_dtype": require(config.get('nonexpert_parameter_dtype', 'float32'),
             f'{label}.nonexpert_parameter_dtype', ('float32',)),
         'mixed_precision_policy': {'param_dtype': 'bfloat16', 'reduce_dtype': require(config.get('reduce_dtype', 'float32'), f'{label}.reduce_dtype', ('bfloat16', 'float32'))},
-        'gradient_accumulation_dtype': require(config.get('gradient_accumulation_dtype', 'float32'), f'{label}.gradient_accumulation_dtype', ('bfloat16', 'float32')),
-        'cpu_expert_optimizer': {'name': 'KTRL MasterAdamW', 'master_dtype': 'float32',
-            'moment_dtype': 'float32', 'compute_copy_dtype': 'bfloat16', 'gradient_buffer_dtype': 'bfloat16', 'device': 'cpu'},
+        'gradient_accumulation_dtype': accumulation,
+        'gpu_shard_dtype': accumulation,
+        'precision': modes,
+        'cpu_expert_optimizer': {'name': 'KTRL MasterAdamW',
+            'master_dtype': 'float32' if modes['cpu_expert']['keep_fp32_master'] else None,
+            'moment_dtype': modes['cpu_expert']['adam_state_dtype'], 'compute_copy_dtype': 'bfloat16',
+            'gradient_buffer_dtype': 'bfloat16', 'device': 'cpu'},
         "fsdp_api": "torch.distributed.fsdp.fully_shard",
         "kt_loader": "kt_kernel.sft.wrapper.load_kt_model",
         "native_source": "kt-kernel/python/sft/wrapper.py",

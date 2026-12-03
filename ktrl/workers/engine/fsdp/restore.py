@@ -122,10 +122,10 @@ def restore_only(trainer, evidence, checkpoint):
                 for point in record["examples"]:
                     i = point["local_flat_index"]
                     assert local_param.detach().reshape(-1)[i].item() == point["after"]
-                    for key in ("exp_avg", "exp_avg_sq")+ (('master',) if record['role']=='cpu_expert' else ()):
+                    for key in ("exp_avg", "exp_avg_sq")+ (('master',) if 'master' in point else ()):
                         assert local(st[key]).reshape(-1)[i].item() == point[key]
                     verified += 1
-                if record['role']=='cpu_expert':
+                if record['role']=='cpu_expert' and 'master' in st:
                     from ktrl.trainer.master_adamw import assert_compute_copy
                     assert_compute_copy(p,st['master'])
             assert verified > 0

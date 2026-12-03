@@ -23,9 +23,15 @@ actor_rollout_ref:
     strategy: fsdp2
     world_size: 8
     training_scope: full
-    nonexpert_parameter_dtype: float32  # GPU FSDP2 FP32 shard high-precision update base.
-    reduce_dtype: bfloat16              # Scheme B: BF16 FSDP2 gradient reduction.
-    gradient_accumulation_dtype: bfloat16  # Explicit BF16 shard sum across microbatches; FP32 only at clip/update.
+    reduce_dtype: bfloat16
+    gradient_accumulation_dtype: bfloat16
+    precision:
+      gpu:
+        keep_fp32_master: true
+        adam_state_dtype: float32
+      cpu_expert:
+        keep_fp32_master: true
+        adam_state_dtype: float32
     learning_rate: 1.0e-6
     ppo_mini_batch_size: 4
     ppo_epochs: 1
