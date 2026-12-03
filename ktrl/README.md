@@ -59,7 +59,7 @@ precision:
 - GPU 计算用 BF16。已有的 `reduce_dtype` 控制规约，`gradient_accumulation_dtype` 控制跨微批 GPU 累积，两者缺省为 FP32。CPU 专家继续使用 KT 的 BF16 梯度缓冲。
 - 每个微批由 FSDP2 规约，直接在与参数分片同 dtype 的梯度上累积。BF16 累积模式保留 BF16 模型参数分片，AdamW 用最多 262144 元素一块的 FP32 更新工作区。启用 GPU master 会另外持有一份分片 FP32 权重。FP32 累积模式直接更新 FP32 参数分片。
 - 两端默认保留 FP32 master 和 FP32 m/v。关闭 master 后，每步的 FP32 权重更新结果舍入回 BF16，可能丢失小更新。BF16 m/v 同样在每步写回时舍入，更新运算仍为 FP32。
-- GPU FP32 累积要求保留 FP32 权重分片。CPU 专家关闭 master 后需同时关闭 `retire_actor_bf16_compute_copy`，因为该功能通过 master 恢复 BF16 权重。配置解析会拒绝冲突组合。
+- GPU FP32 累积要求保留 FP32 权重分片。CPU 专家开启 `retire_actor_bf16_compute_copy` 要求 CPU 专家保留 FP32 master 和 FP32 Adam m/v。KT 的释放预检会验证这三份状态。配置解析会拒绝冲突组合。
 - 完整检查点须保持相同的权重和 Adam 状态布局。旧 BF16 累积实现的 GPU FP32 权重存在模型参数中，与新版 BF16 模型参数及独立 FP32 master 的检查点布局不同。现有模型权重可用于初始化新训练。恢复优化器须用与检查点匹配的布局。
 
 各 rank 的 `gpu_gradient_accumulation` 事件记录每个微批实际观察到的 GPU 及 CPU 专家梯度 dtype。更新记录包含实际 master 和 m/v dtype。跨框架精度对齐还需对 KT native SFT 与 veRL 采集对应证据。

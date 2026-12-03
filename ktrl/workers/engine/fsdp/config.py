@@ -139,6 +139,8 @@ def plan_actor(config, placement):
         raise ValueError("GPU FP32 accumulation requires keep_fp32_master=true on the native FSDP2 path")
     if retire_bf16 and not modes["cpu_expert"]["keep_fp32_master"]:
         raise ValueError("retire_actor_bf16_compute_copy requires a CPU expert FP32 master for restoration")
+    if retire_bf16 and modes["cpu_expert"]["adam_state_dtype"] != "float32":
+        raise ValueError("retire_actor_bf16_compute_copy requires CPU expert FP32 Adam m/v")
     return {
         "publication": {"producer_hash_workers": hash_workers, "producer_hash_workers_source": hash_source},
         "update_optimization": update_opt,
