@@ -69,10 +69,18 @@ def plan_actor(config, placement):
         "retire_cpu_gradients_during_rollout", "parking_slab_mib", "exclusive_cpu_packed_weights",
         "stream_cpu_expert_publication", "reclaim_actor_packed_pages",
         "retire_actor_bf16_compute_copy", "bf16_restore_threads", "publication",
-        "update_optimization", "precision",
+        "update_optimization", "precision", "activation_recompute",
     ))
     strategy = require(config.get("strategy", "fsdp2"), f"{label}.strategy", ("fsdp2",))
     scope = require(config.get("training_scope", "full"), f"{label}.training_scope", ("full",))
+    recompute_label = f"{label}.activation_recompute"
+    recompute = fields(config.get("activation_recompute", {}), recompute_label, ("gpu", "cpu_expert"))
+    gpu_recompute = _boolean(recompute.get("gpu", True), f"{recompute_label}.gpu")
+    cpu_recompute = _boolean(recompute.get("cpu_expert", True), f"{recompute_label}.cpu_expert")
+    if cpu_recompute and not gpu_recompute:
+        raise ValueError(f"{recompute_label}.cpu_expert=true requires gpu=true")
+    if not cpu_recompute and placement["gpu"]["count"]:
+        raise ValueError(f"{recompute_label}.cpu_expert=false requires all routed experts on CPU")
     pools = integer(config.get("kt_threadpool_count", 1), f"{label}.kt_threadpool_count")
     learning_rate = config.get("learning_rate", 1e-6)
     if type(learning_rate) not in (int, float) or not 0 < learning_rate < float("inf"):
@@ -183,6 +191,10 @@ def plan_actor(config, placement):
             "kt_num_threads": kt_num_threads,
             "kt_threadpool_count": pools,
             "kt_tp_enabled": pools > 1,
+            "kt_activation_policy": {
+                "gpu": "recompute" if gpu_recompute else "retain",
+                "cpu": "recompute" if cpu_recompute else "retain",
+            },
             "kt_packed_weight_allocator": "mmap_slab" if reclaim_packed else "legacy",
         },
         "expert_placement": placement,

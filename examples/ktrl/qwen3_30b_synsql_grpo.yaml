@@ -25,6 +25,9 @@ actor_rollout_ref:
     training_scope: full
     reduce_dtype: bfloat16
     gradient_accumulation_dtype: bfloat16
+    activation_recompute:
+      gpu: true
+      cpu_expert: true
     precision:
       gpu:
         keep_fp32_master: true

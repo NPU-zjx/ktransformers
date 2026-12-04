@@ -68,13 +68,17 @@ def main(config,rows_file,out,backend,trace=False,fp32_expert_accum=False,no_che
     tokens=row['prompt']+response
     n=len(response)
     kt=dict(plan['actor']['kt_config'],kt_skip_expert_loading=True,kt_lora_rank=0,
-        kt_model_max_length=len(tokens),kt_activation_policy={'cpu':'recompute','gpu':'recompute'},kt_max_cache_depth=1)
+        kt_model_max_length=len(tokens),kt_max_cache_depth=1)
     if no_checkpoint:kt['kt_activation_policy']={'cpu':'retain','gpu':'retain'}
+    gpu_recompute = kt['kt_activation_policy']['gpu'] == 'recompute'
+    checkpoint_kwargs = {'use_reentrant': False} if gpu_recompute else None
+    if gpu_recompute and backend == 'kt':
+        checkpoint_kwargs['context_fn'] = checkpoint_context
     args=TrainingArguments(output_dir=str(out/'unused'),max_steps=1,per_device_train_batch_size=1,
         gradient_accumulation_steps=1,learning_rate=1e-6,optim='adamw_torch',max_grad_norm=0,
         accelerator_config={'gradient_accumulation_kwargs':{'sync_each_batch':True}},
         bf16=True,report_to='none',save_strategy='no',remove_unused_columns=False,dataloader_pin_memory=False,
-        gradient_checkpointing=not no_checkpoint,gradient_checkpointing_kwargs=dict(use_reentrant=False,**({'context_fn':checkpoint_context} if backend=='kt' else {})),
+        gradient_checkpointing=gpu_recompute, gradient_checkpointing_kwargs=checkpoint_kwargs,
         fsdp='full_shard auto_wrap',fsdp_config=dict(version=2,cpu_ram_efficient_loading=True,
             reshard_after_forward=True,transformer_layer_cls_to_wrap=architecture_spec(plan['model']['architecture'])['wrap_classes']),
         kt_config=kt if backend=='kt' else None)
@@ -154,7 +158,7 @@ def main(config,rows_file,out,backend,trace=False,fp32_expert_accum=False,no_che
             if rank==0:
                 (out/'accepted.json').write_text(json.dumps(dict(backend=backend,optimizer_updates=0,
                     response_tokens=n,prompt_tokens=len(row['prompt']),advantage=1,world=dist.get_world_size(),
-                    gradient_checkpointing=not no_checkpoint,
+                    gradient_checkpointing=gpu_recompute,
                     diagnostic_forward_replay=str(replay_mlp_from) if replay_mlp_from else None,
                     gpu_expert_accumulation='float32' if fp32_expert_accum else 'native')))
             raise Captured()

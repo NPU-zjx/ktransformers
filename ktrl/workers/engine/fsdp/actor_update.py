@@ -974,7 +974,8 @@ def main(config_path, batch_dir, folder, restore_from=None, resume_training=Fals
     kt = dict(plan["actor"]["kt_config"],kt_skip_expert_loading=True,kt_lora_rank=0,
               kt_model_max_length=(plan["inputs"]["context_length"] if resident_rounds
                                    else max(len(r["prompt"])+len(r["response"]) for r in dataset.rows)),
-              kt_activation_policy={"cpu":"recompute","gpu":"recompute"},kt_max_cache_depth=1)
+              kt_max_cache_depth=1)
+    gpu_recompute = kt["kt_activation_policy"]["gpu"] == "recompute"
     if restore_from:
         kt["kt_expert_checkpoint_path"] = str(restore_from)
     args = TrainingArguments(output_dir=str(folder/"trainer"), per_device_train_batch_size=1,
@@ -984,8 +985,10 @@ def main(config_path, batch_dir, folder, restore_from=None, resume_training=Fals
         lr_scheduler_type="constant",max_steps=plan['optimizer_schedule_steps'],logging_steps=1,save_strategy="steps",save_steps=1,report_to="none",
         dataloader_num_workers=0, dataloader_pin_memory=False,remove_unused_columns=False,
         accelerator_config={'gradient_accumulation_kwargs':{'sync_each_batch':True}},
-        bf16=True,seed=plan['inputs']['seed'],ignore_data_skip=True,gradient_checkpointing=True,
-        gradient_checkpointing_kwargs={"use_reentrant":False,"context_fn":checkpoint_context},
+        bf16=True,seed=plan['inputs']['seed'],ignore_data_skip=True,gradient_checkpointing=gpu_recompute,
+        gradient_checkpointing_kwargs=(
+            {"use_reentrant": False, "context_fn": checkpoint_context} if gpu_recompute else None
+        ),
         fsdp="full_shard auto_wrap",fsdp_config={"version":2,"cpu_ram_efficient_loading":True,
            "reshard_after_forward":True,"transformer_layer_cls_to_wrap":architecture_spec(plan["model"]["architecture"])["wrap_classes"]},
         kt_config=kt)

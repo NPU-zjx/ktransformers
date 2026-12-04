@@ -64,6 +64,20 @@ precision:
 
 各 rank 的 `gpu_gradient_accumulation` 事件记录每个微批实际观察到的 GPU 及 CPU 专家梯度 dtype。更新记录包含实际 master 和 m/v dtype。跨框架精度对齐还需对 KT native SFT 与 veRL 采集对应证据。
 
+## Actor 激活重算
+
+Actor 激活重算通过 `actor_rollout_ref.actor.activation_recompute` 设置，GPU 与 CPU 专家默认为 `true`。示例可直接合并到训练配置。
+
+```yaml
+actor_rollout_ref:
+  actor:
+    activation_recompute:
+      gpu: true         # true | false
+      cpu_expert: true  # true | false
+```
+
+两侧都开启时，GPU 与 CPU 专家都重算。仅 GPU 开启时，CPU 专家保留激活，并在 GPU 重算时复用首次前向的 CPU 输出。两侧都关闭时，保留两侧需要的激活。当前 KT 后端要求 CPU 专家重算依赖 GPU checkpointing，关闭 CPU 专家重算则要求所有 routed experts 在 CPU。旧检查点缺少该字段时按原行为视为两侧开启。
+
 ## 证据与验收
 
 当前多轮正式运行及 checkpoint 恢复证据见[正式多轮运行证据快照](docs/multi-round-status.md)。以下两轮数据仅是早期版本的历史验收，不代表当前轮数或功能上限。

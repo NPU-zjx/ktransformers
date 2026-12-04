@@ -13,7 +13,17 @@ def load_resume(checkpoint, plan):
         if not (checkpoint/name).is_file():
             raise ValueError(f"Full published resume checkpoint missing {name}: {checkpoint}")
     data = json.loads((checkpoint/"ktrl-resume.json").read_text())
-    if data["contract"] != contract(plan):
+    saved_contract = data["contract"]
+    saved_kt = saved_contract["actor"].get("kt_config")
+    if saved_kt is not None and "kt_activation_policy" not in saved_kt:
+        # Earlier Actor versions always recomputed on both sides.
+        saved_contract = {
+            **saved_contract,
+            "actor": {**saved_contract["actor"], "kt_config": {
+                **saved_kt, "kt_activation_policy": {"cpu": "recompute", "gpu": "recompute"},
+            }},
+        }
+    if saved_contract != contract(plan):
         raise ValueError("Resume model/data/optimizer/PPO configuration differs from checkpoint")
     state = json.loads((checkpoint/"trainer_state.json").read_text())
     if state["global_step"] != data["optimizer_steps"]:
