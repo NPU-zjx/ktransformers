@@ -23,7 +23,25 @@ def load_resume(checkpoint, plan):
                 **saved_kt, "kt_activation_policy": {"cpu": "recompute", "gpu": "recompute"},
             }},
         }
-    if saved_contract != contract(plan):
+    expected_contract = contract(plan)
+    def _with_default_storage(cfg):
+        kt_cfg = cfg.get("actor", {}).get("kt_config")
+        if kt_cfg is not None and "kt_full_weight_storage" not in kt_cfg:
+            return {
+                **cfg,
+                "actor": {**cfg["actor"], "kt_config": {**kt_cfg, "kt_full_weight_storage": "legacy"}},
+            }
+        return cfg
+
+    saved_norm = _with_default_storage(saved_contract)
+    expected_norm = _with_default_storage(expected_contract)
+    saved_storage = (saved_norm.get("actor", {}).get("kt_config") or {}).get("kt_full_weight_storage")
+    expected_storage = (expected_norm.get("actor", {}).get("kt_config") or {}).get("kt_full_weight_storage")
+    if saved_storage != expected_storage:
+        raise ValueError(
+            f"Resume layout mismatch: checkpoint kt_full_weight_storage={saved_storage!r} != runtime {expected_storage!r}"
+        )
+    if saved_norm != expected_norm:
         raise ValueError("Resume model/data/optimizer/PPO configuration differs from checkpoint")
     state = json.loads((checkpoint/"trainer_state.json").read_text())
     if state["global_step"] != data["optimizer_steps"]:

@@ -15,6 +15,14 @@ import uuid
 
 import torch
 
+from .packed_projection import (
+    compute_packed_aware_digests,
+    digest_projection_source,
+    resolve_projection_source,
+    source_nbytes,
+    source_numel,
+    write_projection_to_slot,
+)
 from .publication_hash import projection_digests, resolve_hash_workers, validate_workers
 from .publication_trace import publication_span, profiled
 
@@ -102,34 +110,35 @@ class ProjectionServer:
                 layer = str(wrapper.layer_idx)
                 shapes, checksums, byte_sizes = {}, {}, {}
                 for projection, name in enumerate(NAMES):
-                    parameter = getattr(backend, name + "_proj_buf")
-                    if getattr(parameter, "_ktrl_bf16_compute_retired", False) or parameter.numel() == 0:
-                        raise RuntimeError("Cannot export retired or zero-storage BF16 expert parameter")
-                    if parameter.dtype != torch.bfloat16 or parameter.ndim != 3:
-                        raise ValueError("Projection stream requires full BF16 expert parameters")
+                    source, shape, size = resolve_projection_source(backend, name)
                     key = (layer, projection)
-                    self.parameters[key] = parameter
-                    size = parameter.numel() * parameter.element_size()
+                    self.parameters[key] = source
                     self.records.append(dict(layer=layer, projection=projection, bytes=size))
-                    shapes[name + "_proj"] = list(parameter.shape)
+                    shapes[name + "_proj"] = shape
                     byte_sizes[name] = size
                     checksums[name] = None
                 layers[layer] = dict(shapes=shapes, bytes=byte_sizes, projection_sha256=checksums)
 
+        self.packed_audit_extra_staging_bytes = 0
         if self.mode == "audit":
-            def measured_digest(key, parameter):
+            def measured_digest(key, source, *, staging_buf=None):
                 layer_key, projection_key = key
                 with publication_span(
                     "producer_projection_sha256",
                     version=version,
                     layer=layer_key,
                     projection=projection_key,
-                    bytes=parameter.numel() * parameter.element_size(),
+                    bytes=source_nbytes(source),
                 ):
-                    return digest(parameter)
+                    return digest_projection_source(source, digest, staging_buf=staging_buf)
 
             with publication_span("producer_hash_total", version=version, workers=hash_workers):
-                checksums = projection_digests(self.parameters.items(), measured_digest, hash_workers, with_key=True)
+                checksums, self.packed_audit_extra_staging_bytes = compute_packed_aware_digests(
+                    self.parameters.items(),
+                    measured_digest,
+                    hash_workers,
+                    projection_digests_fn=projection_digests,
+                )
             with publication_span("projection_owner_setup", version=version):
                 for (layer, projection), checksum in checksums.items():
                     layers[layer]["projection_sha256"][NAMES[projection]] = checksum
@@ -232,7 +241,7 @@ class ProjectionServer:
                 projection=row["projection"],
                 bytes=row["bytes"],
             ):
-                target[: parameter.numel()].copy_(parameter.detach().reshape(-1))
+                write_projection_to_slot(parameter, target[: source_numel(parameter)])
             send(stream, dict(op="ready", sequence=sequence, bytes=row["bytes"]))
             with publication_span("producer_ack_wait", version=self.version, sequence=sequence):
                 response = receive(stream)
@@ -284,7 +293,7 @@ class ProjectionServer:
                     slot=slot,
                     bytes=row["bytes"],
                 ):
-                    target[base : base + parameter.numel()].copy_(parameter.detach().reshape(-1))
+                    write_projection_to_slot(parameter, target[base : base + source_numel(parameter)])
                 inflight[expected_fill] = slot
                 send(stream, dict(op="ready", sequence=expected_fill, slot=slot, bytes=row["bytes"]))
                 expected_fill += 1

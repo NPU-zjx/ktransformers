@@ -9,6 +9,10 @@ def _full_wrappers(model):
             if getattr(layer.wrapper, "_full_weight_grad", False)]
 
 
+def is_packed_full_weight_model(model) -> bool:
+    return any(getattr(w, "is_packed_full_weight", False) for w in _full_wrappers(model))
+
+
 def verify_packed_weight_allocator(model, *, expect_mode):
     """Verify native packed weight allocator stats on rank 0 across all KT layers."""
     wrappers = _full_wrappers(model)
@@ -189,6 +193,88 @@ def transition_bf16_compute(model, optimizer, *, resume, threads=None):
         threads=applied_threads,
         seconds=time.monotonic() - started,
         scope="known tensor storage capacity; physical effect measured separately",
+    )
+
+
+def transition_packed_pool(model, optimizer, *, resume, expect_mode=None, threads=None, audit_mode="full"):
+    """Unified all-rank preflight + packed full-weight pool retirement (munmap) or FP32-master restoration."""
+    started = time.monotonic()
+    wrappers = _full_wrappers(model)
+    error = None
+    try:
+        for wrapper in wrappers:
+            if not getattr(wrapper, "is_packed_full_weight", False):
+                raise RuntimeError(f"Layer {wrapper.layer_idx}: transition_packed_pool requires packed storage")
+            if resume:
+                wrapper._check_residency_idle_common()
+                if not getattr(wrapper, "_packed_suspended", False) or not getattr(wrapper, "_bf16_compute_retired", False):
+                    raise RuntimeError(f"Layer {wrapper.layer_idx}: packed pool is not retired before restore")
+                if wrapper.moe is not None:
+                    raise RuntimeError(f"Layer {wrapper.layer_idx}: C++ MOE owner still present before restore")
+                if optimizer is None:
+                    raise RuntimeError("Packed pool restore requires MasterAdamW optimizer")
+            else:
+                wrapper._check_gradient_residency_idle()
+                if not getattr(wrapper, "_full_grad_suspended", False):
+                    raise RuntimeError(f"Layer {wrapper.layer_idx}: retire CPU gradients before retiring packed pool")
+                if getattr(wrapper, "_packed_suspended", False) or wrapper.moe is None:
+                    raise RuntimeError(f"Layer {wrapper.layer_idx}: packed pool already retired or missing")
+                if optimizer is None:
+                    raise RuntimeError("Packed pool retirement requires MasterAdamW optimizer")
+    except Exception as exc:
+        error = repr(exc)
+    errors = [None] * dist.get_world_size()
+    dist.all_gather_object(errors, error)
+    if any(errors):
+        raise RuntimeError(f"CPU packed pool residency preflight failed: {errors}")
+
+    torch.cuda.synchronize()
+    dist.barrier()
+    previous_threads = torch.get_num_threads()
+    applied_threads = previous_threads
+    layer_summaries = []
+    total_bytes = 0
+    post_bytes = 0
+    total_logical = 0
+    total_mapped = 0
+    try:
+        if resume and wrappers and threads is not None:
+            applied_threads = int(threads)
+            torch.set_num_threads(applied_threads)
+        for wrapper in wrappers:
+            if resume:
+                info = wrapper.resume_packed_full_weight_pool(optimizer, audit_mode=audit_mode)
+                total_bytes += int(info["restored_storage_bytes"])
+                post_bytes += int(info["restored_storage_bytes"])
+            else:
+                info = wrapper.suspend_packed_full_weight_pool(optimizer)
+                total_bytes += int(info["retired_storage_bytes"])
+                post_bytes += int(info["post_storage_bytes"])
+            total_logical += int(info.get("logical_bytes", 0))
+            total_mapped += int(info.get("mapped_bytes", 0))
+            layer_summaries.append(info)
+    finally:
+        if resume and wrappers and threads is not None:
+            torch.set_num_threads(previous_threads)
+    if resume and expect_mode is not None and wrappers:
+        verified = verify_packed_weight_allocator(model, expect_mode=expect_mode)
+        total_logical = verified["total_logical_bytes"]
+        total_mapped = verified["total_mapped_bytes"]
+    dist.barrier()
+    return dict(
+        action="restored" if resume else "retired",
+        expected_mode=expect_mode,
+        layers=len(wrappers),
+        retired_storage_bytes=0 if resume else total_bytes,
+        restored_storage_bytes=total_bytes if resume else 0,
+        post_storage_bytes=post_bytes,
+        logical_bytes=total_logical,
+        mapped_bytes=total_mapped,
+        threads=applied_threads,
+        audit_mode=audit_mode if resume else None,
+        seconds=time.monotonic() - started,
+        layer_summaries=layer_summaries,
+        scope="unified packed pool storage; physical mmap reclamation measured separately",
     )
 
 

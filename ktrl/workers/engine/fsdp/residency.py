@@ -141,6 +141,9 @@ class GPUStateParking:
         for storage, _, _, _ in entries:
             storage.resize_(0)
         self.parked = entries
+        clear_cublas = getattr(torch._C, '_cuda_clearCublasWorkspaces', None)
+        if callable(clear_cublas):
+            clear_cublas()
         torch.cuda.empty_cache()
         return dict(bytes=sum(e[3] for e in entries), storages=len(entries),
                     slab_bytes=self.slab_bytes, slabs=len(self.slabs),

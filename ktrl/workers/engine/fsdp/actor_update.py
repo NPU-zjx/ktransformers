@@ -27,6 +27,7 @@ from . import checkpoint_context
 from .cpu_residency import (
     transition_bf16_compute,
     transition_gradients,
+    transition_packed_pool,
     transition_packed_weights,
     verify_packed_weight_allocator,
 )
@@ -173,7 +174,9 @@ class Evidence(TrainerCallback):
         trainer = self.trainer
         assert trainer.is_kt_enabled and trainer.accelerator.is_fsdp2 and trainer.accelerator.gradient_accumulation_steps == 1
         owned = list(get_kt_named_trainable_params(model))
-        cpu = [(n, p) for n, p in owned if p.device.type == "cpu" and p.ndim == 3]
+        storage_mode = self.plan["actor"]["kt_config"].get("kt_full_weight_storage", "legacy")
+        expected_cpu_ndim = 1 if storage_mode == "packed" else 3
+        cpu = [(n, p) for n, p in owned if p.device.type == "cpu" and p.ndim == expected_cpu_ndim]
         self.cpu_parameters = cpu
         assert state.global_step == self.start_step
         if self.start_step:
@@ -305,7 +308,15 @@ class Evidence(TrainerCallback):
             examples = []
             for k in (changed.nonzero().flatten()[:12].tolist() or list(range(min(12, len(idx))))):
                 i = int(idx[k].item())
-                examples.append(dict(local_flat_index=i,expert_id=i//(p.shape[1]*p.shape[2]) if role=="cpu_expert" else None,
+                if role == "cpu_expert":
+                    if p.ndim == 3:
+                        exp_id = i // (p.shape[1] * p.shape[2])
+                    else:
+                        num_exp = int(getattr(model.config, "num_experts", 1))
+                        exp_id = i // max(1, p.numel() // num_exp)
+                else:
+                    exp_id = None
+                examples.append(dict(local_flat_index=i,expert_id=exp_id,
                     before=old[k].item(), after=new[k].item(), clipped_grad=grad[k].item(),
                     exp_avg=local_tensor(st["exp_avg"]).reshape(-1)[i].item(),
                     exp_avg_sq=local_tensor(st["exp_avg_sq"]).reshape(-1)[i].item()))
@@ -438,7 +449,14 @@ class Evidence(TrainerCallback):
         dist.barrier()
 
         if expected_action == "retire":
-            release_result = transition_bf16_compute(model, trainer.optimizer, resume=False)
+            storage_mode = self.plan["actor"]["kt_config"].get("kt_full_weight_storage", "legacy")
+            if storage_mode == "packed":
+                expect_mode = "mmap_slab" if self.plan["actor"]["reclaim_actor_packed_pages"] else "legacy"
+                release_result = transition_packed_pool(
+                    model, trainer.optimizer, resume=False, expect_mode=expect_mode
+                )
+            else:
+                release_result = transition_bf16_compute(model, trainer.optimizer, resume=False)
             self.event("cpu_bf16_compute_retired", **release_result)
         else:
             dist.barrier()
@@ -544,27 +562,52 @@ class Evidence(TrainerCallback):
             if trainer.rollout_state_parking.parked:
                 restored = trainer.rollout_state_parking.restore()
                 save(next_round/f"actor-restored-rank{self.rank}.json", restored)
-            if self.plan['actor']['retire_actor_bf16_compute_copy']:
-                restored_bf16 = transition_bf16_compute(
-                    model,
-                    trainer.optimizer,
-                    resume=True,
-                    threads=self.plan['actor']['bf16_restore_threads'],
-                )
-                save(next_round / f"actor-bf16-restored-rank{self.rank}.json", restored_bf16)
-                self.event('cpu_bf16_compute_restored', **restored_bf16)
-            if self.plan['actor']['exclusive_cpu_packed_weights']:
-                expect_mode = "mmap_slab" if self.plan['actor']['reclaim_actor_packed_pages'] else "legacy"
-                restored_packed = transition_packed_weights(model, resume=True, expect_mode=expect_mode)
-                save(next_round / f"actor-packed-restored-rank{self.rank}.json", restored_packed)
-                self.event(
-                    'cpu_packed_restored',
-                    next_round=str(next_round),
-                    layers=restored_packed['layers'],
-                    logical_bytes=restored_packed['logical_bytes'],
-                    mapped_bytes=restored_packed['mapped_bytes'],
-                    seconds=restored_packed['seconds'],
-                )
+            storage_mode = self.plan['actor']['kt_config'].get('kt_full_weight_storage', 'legacy')
+            if storage_mode == 'packed':
+                if self.plan['actor']['retire_actor_bf16_compute_copy']:
+                    expect_mode = "mmap_slab" if self.plan['actor']['reclaim_actor_packed_pages'] else "legacy"
+                    restore_audit = self.plan['actor'].get('update_optimization', {}).get('compute_copy_audit_mode', 'full')
+                    restored_pool = transition_packed_pool(
+                        model,
+                        trainer.optimizer,
+                        resume=True,
+                        expect_mode=expect_mode,
+                        threads=self.plan['actor']['bf16_restore_threads'],
+                        audit_mode=restore_audit,
+                    )
+                    save(next_round / f"actor-bf16-restored-rank{self.rank}.json", restored_pool)
+                    save(next_round / f"actor-packed-restored-rank{self.rank}.json", restored_pool)
+                    self.event('cpu_bf16_compute_restored', **restored_pool)
+                    self.event(
+                        'cpu_packed_restored',
+                        next_round=str(next_round),
+                        layers=restored_pool['layers'],
+                        logical_bytes=restored_pool['logical_bytes'],
+                        mapped_bytes=restored_pool['mapped_bytes'],
+                        seconds=restored_pool['seconds'],
+                    )
+            else:
+                if self.plan['actor']['retire_actor_bf16_compute_copy']:
+                    restored_bf16 = transition_bf16_compute(
+                        model,
+                        trainer.optimizer,
+                        resume=True,
+                        threads=self.plan['actor']['bf16_restore_threads'],
+                    )
+                    save(next_round / f"actor-bf16-restored-rank{self.rank}.json", restored_bf16)
+                    self.event('cpu_bf16_compute_restored', **restored_bf16)
+                if self.plan['actor']['exclusive_cpu_packed_weights']:
+                    expect_mode = "mmap_slab" if self.plan['actor']['reclaim_actor_packed_pages'] else "legacy"
+                    restored_packed = transition_packed_weights(model, resume=True, expect_mode=expect_mode)
+                    save(next_round / f"actor-packed-restored-rank{self.rank}.json", restored_packed)
+                    self.event(
+                        'cpu_packed_restored',
+                        next_round=str(next_round),
+                        layers=restored_packed['layers'],
+                        logical_bytes=restored_packed['logical_bytes'],
+                        mapped_bytes=restored_packed['mapped_bytes'],
+                        seconds=restored_packed['seconds'],
+                    )
             if self.plan['actor']['retire_cpu_gradients_during_rollout']:
                 restored_cpu = transition_gradients(model, resume=True)
                 self.event('cpu_gradients_restored', **restored_cpu)
@@ -1126,16 +1169,22 @@ def finish_round(trainer, evidence, model, *, model_only, synchronize=False, che
     if rank == 0:
         save(folder/"native-expert-profile.json", collect_kt_sft_profile(model))
     if synchronize and evidence.plan['actor']['exclusive_cpu_packed_weights']:
-        expect_mode = "mmap_slab" if evidence.plan['actor']['reclaim_actor_packed_pages'] else "legacy"
-        retired_packed = transition_packed_weights(model, resume=False, expect_mode=expect_mode)
-        save(folder / f"actor-packed-retired-rank{rank}.json", retired_packed)
-        evidence.event(
-            'cpu_packed_retired',
-            layers=retired_packed['layers'],
-            logical_bytes=retired_packed['logical_bytes'],
-            mapped_bytes=retired_packed['mapped_bytes'],
-            seconds=retired_packed['seconds'],
-        )
+        storage_mode = evidence.plan['actor']['kt_config'].get('kt_full_weight_storage', 'legacy')
+        if storage_mode == 'packed':
+            # Packed single-copy pool must stay alive for Option (a) publication and
+            # is retired after ATOMIC_READY inside _handle_post_publication_release.
+            evidence.event('cpu_packed_retained_for_publication', storage='packed')
+        else:
+            expect_mode = "mmap_slab" if evidence.plan['actor']['reclaim_actor_packed_pages'] else "legacy"
+            retired_packed = transition_packed_weights(model, resume=False, expect_mode=expect_mode)
+            save(folder / f"actor-packed-retired-rank{rank}.json", retired_packed)
+            evidence.event(
+                'cpu_packed_retired',
+                layers=retired_packed['layers'],
+                logical_bytes=retired_packed['logical_bytes'],
+                mapped_bytes=retired_packed['mapped_bytes'],
+                seconds=retired_packed['seconds'],
+            )
     assert trainer.state.global_step==evidence.target_step and len(trainer.seen)==len(dataset)//world
     all_uids=[None]*world
     dist.all_gather_object(all_uids,trainer.seen)

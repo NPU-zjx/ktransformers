@@ -77,6 +77,7 @@ def plan_actor(config, placement):
         "stream_cpu_expert_publication", "reclaim_actor_packed_pages",
         "retire_actor_bf16_compute_copy", "bf16_restore_threads", "publication",
         "update_optimization", "precision", "activation_recompute",
+        "kt_full_weight_storage",
     ))
     strategy = require(config.get("strategy", "fsdp2"), f"{label}.strategy", ("fsdp2",))
     scope = require(config.get("training_scope", "full"), f"{label}.training_scope", ("full",))
@@ -124,6 +125,20 @@ def plan_actor(config, placement):
             "stream_cpu_expert_publication=true, exclusive_cpu_packed_weights=true, "
             "retire_cpu_gradients_during_rollout=true, full training scope, and 0 GPU routed experts"
         )
+    full_weight_storage = require(
+        config.get("kt_full_weight_storage", "legacy"),
+        f"{label}.kt_full_weight_storage",
+        ("legacy", "packed"),
+    )
+    if full_weight_storage == "packed":
+        if pools != 1:
+            raise ValueError(
+                f"{label}.kt_full_weight_storage='packed' requires kt_threadpool_count == 1 (got {pools})"
+            )
+        if scope != "full" or placement["gpu"]["count"] != 0:
+            raise ValueError(
+                f"{label}.kt_full_weight_storage='packed' requires full training scope and 0 GPU routed experts"
+            )
     bf16_restore_threads = (
         integer(config["bf16_restore_threads"], f"{label}.bf16_restore_threads", 1, 256)
         if config.get("bf16_restore_threads") is not None
@@ -226,6 +241,7 @@ def plan_actor(config, placement):
                 "cpu": "recompute" if cpu_recompute else "retain",
             },
             "kt_packed_weight_allocator": "mmap_slab" if reclaim_packed else "legacy",
+            "kt_full_weight_storage": full_weight_storage,
         },
         "expert_placement": placement,
         "ownership_target": {

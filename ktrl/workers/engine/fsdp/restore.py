@@ -67,6 +67,7 @@ def restore_only(trainer, evidence, checkpoint):
             del full
         if rank==0:
             index=json.loads((checkpoint/'kt_full_experts.index.json').read_text())
+            wrappers_by_layer={str(w.layer_idx):getattr(w,'wrapper',w) for w in getattr(model,'_kt_wrappers',())}
             for name,parameter in get_kt_named_trainable_params(model):
                 match=re.fullmatch(r'kt.layers.(\d+).experts.base.(gate|up|down)_proj',name)
                 if not match:failures.append(f'Unexpected CPU parameter: {name}');continue
@@ -75,7 +76,15 @@ def restore_only(trainer, evidence, checkpoint):
                     key=next(k for k in handle.keys() if k.endswith(match[2]+'_proj'))
                     expected=handle.get_tensor(key)
                     assert parameter.device.type=='cpu'
-                    if parameter.dtype!=expected.dtype or not torch.equal(parameter.detach(),expected):
+                    actual_cpu=parameter.detach()
+                    if actual_cpu.ndim==1:
+                        backend=wrappers_by_layer.get(match[1])
+                        if backend is None or not getattr(backend,'is_packed_full_weight',False) or getattr(backend,'moe',None) is None:
+                            failures.append(f'Packed CPU backend unavailable for {name}')
+                            continue
+                        actual_cpu=torch.empty_like(expected)
+                        backend.moe.unpack_pool_buffer(parameter.data_ptr(),actual_cpu.data_ptr(),match[2],0)
+                    if actual_cpu.dtype!=expected.dtype or not torch.equal(actual_cpu,expected):
                         failures.append(f'CPU parameter differs: {name}')
                     checked.append(dict(name=name,role='cpu_expert',elements=parameter.numel(),dtype=str(parameter.dtype)))
             (evidence.out/'all-restored-weights.json').write_text(json.dumps(dict(

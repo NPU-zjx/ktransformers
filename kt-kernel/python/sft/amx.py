@@ -21,6 +21,7 @@ from kt_kernel_ext.moe import MOESFTConfig
 logger = logging.getLogger(__name__)
 
 from ..utils.loader import BF16SafeTensorLoader, MXFP4SafeTensorLoader, SafeTensorLoader
+from .config import validate_packed_full_weight_storage
 
 try:
     from kt_kernel_ext.moe import (
@@ -118,6 +119,7 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
         full_weight_grad: bool = False,
         packed_weight_allocator: str = "legacy",
         swiglu_limit: float = 0.0,
+        full_weight_storage: str = "legacy",
     ):
         if not _HAS_AMX_SFT_SUPPORT and not (is_mxfp4_sft_method(method) or is_rawint4_sft_method(method)):
             raise RuntimeError(
@@ -145,6 +147,7 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             lora_dropout=lora_dropout,
             max_cache_depth=max_cache_depth,
             full_weight_grad=full_weight_grad,
+            full_weight_storage=full_weight_storage,
         )
 
         self.method = method
@@ -231,6 +234,9 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             self.group_size = 32
             self.zero_point = False
 
+        if getattr(self, "is_packed_full_weight", False):
+            self._validate_packed_storage()
+
         if method not in _SFT_METHOD_TO_CLASS:
             raise ValueError(f"Unknown SFT method: {method}. Supported: {list(_SFT_METHOD_TO_CLASS.keys())}")
 
@@ -246,6 +252,47 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
         self.down_scale: Optional[torch.Tensor] = None
 
         self._moe_class = moe_class
+
+    def _validate_packed_storage(self) -> None:
+        validate_packed_full_weight_storage(
+            storage=self.kt_full_weight_storage,
+            backend=self.method,
+            full_weight_grad=self._full_weight_grad,
+            lora_rank=self.lora_rank,
+            train_mode="full",
+            num_gpu_experts=self.num_gpu_experts,
+        )
+        if self.hidden_size % 32 != 0:
+            raise ValueError(f"kt_full_weight_storage='packed' requires hidden_size % 32 == 0, got {self.hidden_size}")
+        if self.threadpool_count < 1 or self.moe_intermediate_size % self.threadpool_count != 0:
+            raise ValueError(
+                "kt_full_weight_storage='packed' requires moe_intermediate_size divisible by threadpool_count"
+            )
+        if (self.moe_intermediate_size // self.threadpool_count) % 32 != 0:
+            raise ValueError(
+                "kt_full_weight_storage='packed' requires intermediate_size_per_tp % 32 == 0, "
+                f"got {self.moe_intermediate_size // self.threadpool_count}"
+            )
+
+    def unpack_full_weights_into(
+        self, gate_dst: torch.Tensor, up_dst: torch.Tensor, down_dst: torch.Tensor
+    ) -> None:
+        if self.moe is None:
+            raise RuntimeError("C++ MOE instance is not initialized")
+        self.moe.unpack_forward_weights_to_full_bf16(
+            gate_dst.data_ptr(), up_dst.data_ptr(), down_dst.data_ptr(), self.moe_intermediate_size, 0, -1
+        )
+
+    def reload_packed_full_weights_from_tensors(
+        self, gate_src: torch.Tensor, up_src: torch.Tensor, down_src: torch.Tensor
+    ) -> None:
+        if self.moe is None:
+            raise RuntimeError("C++ MOE instance is not initialized")
+        g, u, d = gate_src.contiguous(), up_src.contiguous(), down_src.contiguous()
+        self._wait_for_pending_backward_repack()
+        self.moe.set_base_weight_pointers(g.data_ptr(), u.data_ptr(), d.data_ptr())
+        self.cpu_infer.submit(self.moe.load_weights_task())
+        self.cpu_infer.sync()
 
     def _apply_packed_weight_allocator(self, config) -> None:
         if self.packed_weight_allocator == "mmap_slab":
@@ -326,6 +373,10 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
 
     def suspend_packed_weights(self) -> dict:
         """Release the private packed owner after all forward/backward consumers."""
+        if getattr(self, "is_packed_full_weight", False):
+            raise RuntimeError(
+                "Packed full-weight storage uses suspend_packed_full_weight_pool(optimizer) after publication"
+            )
         import sys
         self._check_gradient_residency_idle()
         if self.method != "AMXBF16_SFT" or not getattr(self, "_full_grad_suspended", False):
@@ -366,6 +417,10 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
         }
 
     def resume_packed_weights(self) -> dict:
+        if getattr(self, "is_packed_full_weight", False):
+            raise RuntimeError(
+                "Packed full-weight storage uses resume_packed_full_weight_pool(optimizer) from FP32 master"
+            )
         if not getattr(self, "_packed_suspended", False) or self.moe is not None:
             raise RuntimeError("Packed weights are not suspended")
         if getattr(self, "_bf16_compute_retired", False):
@@ -415,6 +470,272 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             "generation": int(self._packed_allocation_generation),
         }
 
+    @torch.no_grad()
+    def suspend_packed_full_weight_pool(self, optimizer) -> dict:
+        """Retire the single C++ packed weight pool (MmapSlab munmap) while preserving nn.Parameter identity."""
+        import gc
+        import sys
+        from .base import _FULL_WEIGHT_PROJS
+
+        if not getattr(self, "is_packed_full_weight", False):
+            raise RuntimeError("suspend_packed_full_weight_pool requires kt_full_weight_storage='packed'")
+        if int(self.threadpool_count) != 1:
+            raise RuntimeError(
+                f"suspend_packed_full_weight_pool requires kt_threadpool_count == 1 (got {self.threadpool_count})"
+            )
+        self._check_gradient_residency_idle()
+        if not getattr(self, "_full_grad_suspended", False):
+            raise RuntimeError("Retire full-weight gradients before suspending packed full-weight pool")
+        if getattr(self, "_packed_suspended", False) or getattr(self, "_bf16_compute_retired", False):
+            raise RuntimeError("Packed full-weight pool is already suspended/retired")
+        if getattr(self, "_pending_inference_output_cpu", None) is not None:
+            raise RuntimeError("An inference forward is pending")
+        if optimizer is None:
+            raise RuntimeError("Packed full-weight pool retirement requires MasterAdamW optimizer instance")
+        if self.moe is None:
+            raise RuntimeError("C++ MOE owner is already None")
+
+        self._assert_packed_pool_aliases()
+        entries: dict[str, dict] = {}
+        total_bytes = 0
+        for proj, short_proj in _FULL_WEIGHT_PROJS:
+            buf_name = f"{proj}_buf"
+            param = getattr(self, buf_name, None)
+            if param is None or not isinstance(param, torch.nn.Parameter):
+                raise RuntimeError(f"Layer {self.layer_idx} {buf_name}: missing packed Parameter")
+            expected_shape = tuple(param.shape)
+            state = optimizer.state.get(param)
+            if not isinstance(state, dict) or "master" not in state:
+                raise RuntimeError(
+                    f"Layer {self.layer_idx} {buf_name}: missing FP32 master optimizer state; cannot retire packed pool"
+                )
+            for state_key in ("master", "exp_avg", "exp_avg_sq"):
+                tensor = state.get(state_key)
+                if (
+                    not torch.is_tensor(tensor)
+                    or tensor.device.type != "cpu"
+                    or tensor.dtype != torch.float32
+                    or tuple(tensor.shape) != expected_shape
+                    or not tensor.is_contiguous()
+                ):
+                    raise RuntimeError(
+                        f"Layer {self.layer_idx} {buf_name}: invalid optimizer state[{state_key!r}] for packed pool retirement"
+                    )
+            step_tensor = state.get("step")
+            if not torch.is_tensor(step_tensor) or step_tensor.numel() != 1:
+                raise RuntimeError(f"Layer {self.layer_idx} {buf_name}: invalid optimizer state['step']")
+            nbytes = int(param.untyped_storage().nbytes())
+            entries[buf_name] = {
+                "proj": proj,
+                "short_proj": short_proj,
+                "param_id": id(param),
+                "shape": list(expected_shape),
+                "storage_nbytes": nbytes,
+            }
+            total_bytes += nbytes
+
+        before_stats = self.packed_weight_allocator_stats()
+        self.cpu_infer.sync()
+        for event, _ in self._inference_inflight:
+            event.synchronize()
+        self._inference_inflight.clear()
+
+        post_bytes = 0
+        for buf_name, info in entries.items():
+            param = getattr(self, buf_name)
+            param.data = torch.empty((0,), dtype=torch.bfloat16, device="cpu")
+            param._kt_moe_owner = None
+            param._ktrl_bf16_compute_retired = True
+            new_nbytes = int(param.untyped_storage().nbytes())
+            if new_nbytes != 0 or id(param) != info["param_id"]:
+                raise RuntimeError(f"Layer {self.layer_idx} {buf_name}: failed to release packed pool view cleanly")
+            post_bytes += new_nbytes
+
+        gc.collect()
+        if sys.getrefcount(self.moe) != 2:
+            raise RuntimeError(
+                f"Layer {self.layer_idx}: external native owner reference prevents packed pool retirement "
+                f"(refcount={sys.getrefcount(self.moe)})"
+            )
+        self.moe = None
+        config = getattr(self, "_native_residency_config", None)
+        if config is not None:
+            config.gate_proj = 0
+            config.up_proj = 0
+            config.down_proj = 0
+        self._packed_suspended = True
+        self._bf16_compute_retired = True
+        self._bf16_compute_retired_meta = {
+            "layer_idx": int(self.layer_idx),
+            "entries": entries,
+            "total_storage_bytes": int(total_bytes),
+        }
+        self._retired_packed_owner_generations = (
+            [int(p["owner_generation"]) for p in before_stats.get("parts", [])]
+            if isinstance(before_stats, dict) and before_stats.get("parts")
+            else None
+        )
+        return {
+            "layer_idx": int(self.layer_idx),
+            "allocator_mode": (
+                before_stats.get("allocator_mode")
+                if isinstance(before_stats, dict)
+                else self.packed_weight_allocator
+            ),
+            "retired_storage_bytes": int(total_bytes),
+            "post_storage_bytes": int(post_bytes),
+            "logical_bytes": int(before_stats.get("total_logical_bytes", 0)) if isinstance(before_stats, dict) else 0,
+            "mapped_bytes": int(before_stats.get("total_mapped_bytes", 0)) if isinstance(before_stats, dict) else 0,
+            "owner_generations": self._retired_packed_owner_generations,
+            "param_ids": {name: info["param_id"] for name, info in entries.items()},
+        }
+
+    @torch.no_grad()
+    def resume_packed_full_weight_pool(
+        self,
+        optimizer,
+        *,
+        verify_chunk: int = 1048576,
+        audit_mode: str = "full",
+        audit_sample_chunks: int = 64,
+        audit_seed: int = 20261213,
+        sample_chunk: int = 262144,
+    ) -> dict:
+        """Allocate a fresh C++ packed pool and populate it directly from 1-D packed FP32 master weights."""
+        import weakref
+        from .base import _FULL_WEIGHT_PROJS, _OwnedPoolBytes
+
+        if not getattr(self, "is_packed_full_weight", False):
+            raise RuntimeError("resume_packed_full_weight_pool requires kt_full_weight_storage='packed'")
+        self._check_residency_idle_common()
+        if not getattr(self, "_packed_suspended", False) or not getattr(self, "_bf16_compute_retired", False):
+            raise RuntimeError("Packed full-weight pool is not suspended/retired")
+        if self.moe is not None:
+            raise RuntimeError("C++ MOE owner must be None while packed pool is suspended")
+        if optimizer is None:
+            raise RuntimeError("Packed full-weight pool restore requires MasterAdamW optimizer instance")
+        meta = getattr(self, "_bf16_compute_retired_meta", None)
+        if not isinstance(meta, dict) or "entries" not in meta:
+            raise RuntimeError("Missing packed pool retirement metadata")
+
+        config = self._native_residency_config
+        config.full_weight_packed = True
+        config.gate_proj = 0
+        config.up_proj = 0
+        config.down_proj = 0
+        self._apply_packed_weight_allocator(config)
+        native = self._moe_class(config)
+        stats = self._verify_packed_weight_allocator(
+            native,
+            previous_generations=getattr(self, "_retired_packed_owner_generations", None),
+        )
+
+        if audit_mode not in ("full", "sampled"):
+            raise ValueError(f"resume_packed_full_weight_pool audit_mode must be 'full' or 'sampled', got {audit_mode!r}")
+        import random as _random
+        restored_views: dict[str, torch.Tensor] = {}
+        restored_bytes = 0
+        verified_chunks_total = 0
+        for proj_idx, (proj, short_proj) in enumerate(_FULL_WEIGHT_PROJS):
+            buf_name = f"{proj}_buf"
+            info = meta["entries"][buf_name]
+            param = getattr(self, buf_name, None)
+            if param is None or id(param) != info["param_id"]:
+                raise RuntimeError(f"Layer {self.layer_idx} {buf_name}: Parameter identity changed while retired")
+            state = optimizer.state.get(param)
+            if not isinstance(state, dict) or "master" not in state:
+                raise RuntimeError(f"Layer {self.layer_idx} {buf_name}: FP32 master missing during packed pool restore")
+            master = state["master"]
+            expected_shape = tuple(info["shape"])
+            if (
+                not torch.is_tensor(master)
+                or master.device.type != "cpu"
+                or master.dtype != torch.float32
+                or tuple(master.shape) != expected_shape
+                or not master.is_contiguous()
+            ):
+                raise RuntimeError(f"Layer {self.layer_idx} {buf_name}: invalid FP32 master during packed pool restore")
+
+            ptr, nbytes = native.forward_weight_pool(short_proj, 0)
+            if int(nbytes) != int(info["storage_nbytes"]):
+                raise RuntimeError(
+                    f"Layer {self.layer_idx} {buf_name}: restored pool nbytes {nbytes} != {info['storage_nbytes']}"
+                )
+            owned = _OwnedPoolBytes(int(ptr), int(nbytes), native)
+            u8 = torch.frombuffer(owned._buf, dtype=torch.uint8)
+            weakref.finalize(u8.untyped_storage(), lambda _o=owned: None)
+            view = u8.view(torch.bfloat16)
+            if tuple(view.shape) != expected_shape:
+                raise RuntimeError(
+                    f"Layer {self.layer_idx} {buf_name}: restored view shape {tuple(view.shape)} != {expected_shape}"
+                )
+
+            # Single multi-threaded FP32->BF16 conversion directly into the packed MmapSlab pool.
+            view.copy_(master)
+            total_elems = int(view.numel())
+            if audit_mode == "full":
+                for start in range(0, total_elems, verify_chunk):
+                    end = min(start + verify_chunk, total_elems)
+                    if not torch.equal(view[start:end], master[start:end].to(torch.bfloat16)):
+                        raise RuntimeError(
+                            f"Layer {self.layer_idx} {buf_name}: restored packed pool chunk differs from master.to(bfloat16)"
+                        )
+                    verified_chunks_total += 1
+            else:
+                blk_sz = max(1, min(int(sample_chunk), total_elems))
+                n_blocks = (total_elems + blk_sz - 1) // blk_sz
+                if n_blocks <= int(audit_sample_chunks) + 2:
+                    block_indices = list(range(n_blocks))
+                else:
+                    rng = _random.Random(int(audit_seed) ^ (int(self.layer_idx) * 1009 + proj_idx * 97))
+                    interior = rng.sample(range(1, n_blocks - 1), int(audit_sample_chunks))
+                    block_indices = [0, *sorted(interior), n_blocks - 1]
+                for bi in block_indices:
+                    start = bi * blk_sz
+                    end = min(start + blk_sz, total_elems)
+                    if not torch.equal(view[start:end], master[start:end].to(torch.bfloat16)):
+                        raise RuntimeError(
+                            f"Layer {self.layer_idx} {buf_name}: restored packed pool sampled block {bi} differs from master.to(bfloat16)"
+                        )
+                    verified_chunks_total += 1
+            restored_views[buf_name] = view
+            restored_bytes += int(nbytes)
+
+        for buf_name, view in restored_views.items():
+            param = getattr(self, buf_name)
+            param.data = view
+            param._kt_moe_owner = native
+            param._ktrl_bf16_compute_retired = False
+
+        native.invalidate_weight_derived_caches()
+        self.moe = native
+        self._assert_packed_pool_aliases()
+        self._base_weights_dirty = False
+        self._backward_repack_pending = False
+        self._packed_suspended = False
+        self._bf16_compute_retired = False
+        self._bf16_compute_retired_meta = None
+        self._packed_allocation_generation = getattr(self, "_packed_allocation_generation", 0) + 1
+        self._bf16_compute_allocation_generation = int(self._bf16_compute_allocation_generation) + 1
+        return {
+            "layer_idx": int(self.layer_idx),
+            "allocator_mode": (
+                stats.get("allocator_mode") if isinstance(stats, dict) else self.packed_weight_allocator
+            ),
+            "restored_storage_bytes": int(restored_bytes),
+            "logical_bytes": int(stats.get("total_logical_bytes", 0)) if isinstance(stats, dict) else 0,
+            "mapped_bytes": int(stats.get("total_mapped_bytes", 0)) if isinstance(stats, dict) else 0,
+            "owner_generations": (
+                [int(p["owner_generation"]) for p in stats.get("parts", [])]
+                if isinstance(stats, dict) and stats.get("parts")
+                else None
+            ),
+            "param_ids": {name: info["param_id"] for name, info in meta["entries"].items()},
+            "generation": int(self._packed_allocation_generation),
+            "audit_mode": audit_mode,
+            "verified_chunks": int(verified_chunks_total),
+        }
+
     # ========== Template method: C++ task construction ==========
 
     def _make_forward_task(self, buffer: KExpertsSFTBuffer, save_for_backward: bool):
@@ -452,15 +773,16 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
                 0,  # grad_gate_proj, grad_up_proj, grad_down_proj
             )
 
-        # Base weight grad pointers (nullptr if not in full mode)
+        # Base weight grad pointers (nullptr if not in full mode; packed uses set_packed_grad_buffers)
+        use_rowmajor_grad_ptrs = self._full_weight_grad and not getattr(self, "is_packed_full_weight", False)
         grad_gate_proj_ptr = (
-            self.grad_gate_proj_buf.data_ptr() if self._full_weight_grad and self.grad_gate_proj_buf is not None else 0
+            self.grad_gate_proj_buf.data_ptr() if use_rowmajor_grad_ptrs and self.grad_gate_proj_buf is not None else 0
         )
         grad_up_proj_ptr = (
-            self.grad_up_proj_buf.data_ptr() if self._full_weight_grad and self.grad_up_proj_buf is not None else 0
+            self.grad_up_proj_buf.data_ptr() if use_rowmajor_grad_ptrs and self.grad_up_proj_buf is not None else 0
         )
         grad_down_proj_ptr = (
-            self.grad_down_proj_buf.data_ptr() if self._full_weight_grad and self.grad_down_proj_buf is not None else 0
+            self.grad_down_proj_buf.data_ptr() if use_rowmajor_grad_ptrs and self.grad_down_proj_buf is not None else 0
         )
 
         backward_args = (
@@ -551,6 +873,17 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
         config.share_backward_bb = getattr(self, "share_backward_bb", False)
         config.share_cache_pool = getattr(self, "share_cache_pool", False)
         config.full_weight_grad = self._full_weight_grad
+        if getattr(self, "is_packed_full_weight", False):
+            self._validate_packed_storage()
+            if (
+                getattr(self, "_use_kt_direct_load", False)
+                or getattr(self, "_use_projs_path", False)
+                or getattr(self, "_use_rawint4_tensor_path", False)
+            ):
+                raise ValueError("kt_full_weight_storage='packed' supports BF16 tensor loading only")
+            if getattr(self, "moe", None) is not None:
+                raise RuntimeError("Recreating C++ MOE object is forbidden when kt_full_weight_storage='packed'")
+            config.full_weight_packed = True
         config.authoritative_optimizer_grads = self._uses_authoritative_optimizer_grads
         config.physical_to_logical_map = self._physical_to_logical_map_cpu.data_ptr()
         config.swiglu_limit = self.swiglu_limit
@@ -628,9 +961,10 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             self.cpu_infer.submit(self.moe.warm_up_task())
             self.cpu_infer.sync()
 
-        # Release Python-side weight tensors (C++ copied them)
-        # In full_weight_grad mode, keep them for nn.Parameter initialization
-        if not self._full_weight_grad:
+        # Release Python-side weight tensors (C++ copied them).
+        # In legacy full_weight_grad mode, keep them for nn.Parameter initialization;
+        # in packed mode, drop them immediately because C++ owns the authoritative pool.
+        if not self._full_weight_grad or getattr(self, "is_packed_full_weight", False):
             self.gate_proj = None
             self.up_proj = None
             self.down_proj = None
@@ -1181,6 +1515,53 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             self.down_lora_b.data_ptr(),
         )
 
+    def _assert_packed_pool_aliases(self) -> None:
+        from .base import _FULL_WEIGHT_PROJS
+
+        packed_map = getattr(self, "_packed_proj_params", None) or {}
+        tp_count = int(self.threadpool_count)
+        for proj, short_proj in _FULL_WEIGHT_PROJS:
+            parts = packed_map.get(proj)
+            if not parts or len(parts) != tp_count:
+                raise RuntimeError(
+                    f"Layer {self.layer_idx} {proj}: missing packed Parameter bindings "
+                    f"(got {0 if not parts else len(parts)}, expected {tp_count})"
+                )
+            for tp_part, param in enumerate(parts):
+                ptr, pool_nbytes = self.moe.forward_weight_pool(short_proj, tp_part)
+                expected_ptr = int(ptr)
+                expected_nbytes = int(pool_nbytes)
+                if tp_part == 0 and getattr(self, f"{proj}_buf", None) is not param:
+                    raise RuntimeError(
+                        f"Layer {self.layer_idx} {proj}.tp0: {proj}_buf attribute was replaced "
+                        "and no longer references the registered packed Parameter"
+                    )
+                actual_ptr = int(param.data_ptr())
+                actual_storage_nbytes = int(param.untyped_storage().nbytes())
+                actual_numel_bytes = int(param.numel()) * int(param.element_size())
+                if (
+                    actual_ptr != expected_ptr
+                    or actual_storage_nbytes != expected_nbytes
+                    or actual_numel_bytes != expected_nbytes
+                ):
+                    raise RuntimeError(
+                        f"Layer {self.layer_idx} {proj}.tp{tp_part}: packed Parameter no longer aliases "
+                        f"C++ forward pool (expected ptr={hex(expected_ptr)}, nbytes={expected_nbytes}; "
+                        f"got data_ptr={hex(actual_ptr)}, storage_nbytes={actual_storage_nbytes}, "
+                        f"numel_bytes={actual_numel_bytes}, shape={tuple(param.shape)})"
+                    )
+                if (
+                    param.ndim != 1
+                    or param.dtype != torch.bfloat16
+                    or param.device.type != "cpu"
+                    or not param.is_contiguous()
+                ):
+                    raise RuntimeError(
+                        f"Layer {self.layer_idx} {proj}.tp{tp_part}: packed Parameter must remain a contiguous "
+                        f"1-D CPU BF16 tensor (got ndim={param.ndim}, dtype={param.dtype}, "
+                        f"device={param.device}, contiguous={param.is_contiguous()})"
+                    )
+
     def update_base_weights(self) -> None:
         """Sync updated base weight parameters back to C++ kernel after optimizer step."""
         if not self._weights_loaded:
@@ -1193,6 +1574,22 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             raise RuntimeError("Resume packed weights before update_base_weights()")
         if self.gate_proj_buf is None:
             raise RuntimeError("Base weight buffers not initialized. Call init_full_weight_grad_buffers() first.")
+
+        if getattr(self, "_pending_resume_checkpoint_meta", None) is not None:
+            from .checkpoint import validate_resumed_full_weight_optimizer_layout
+
+            validate_resumed_full_weight_optimizer_layout(self)
+
+        if getattr(self, "is_packed_full_weight", False):
+            if self.moe is None or not hasattr(self.moe, "invalidate_weight_derived_caches"):
+                raise RuntimeError(
+                    f"Layer {self.layer_idx}: kt_full_weight_storage='packed' requires "
+                    "moe.invalidate_weight_derived_caches(); recreating the C++ MOE object is forbidden"
+                )
+            self._assert_packed_pool_aliases()
+            self.moe.invalidate_weight_derived_caches()
+            self._backward_repack_pending = False
+            return
 
         logger.info(f"Layer {self.layer_idx}: update_base_weights() - syncing updated weights to C++ kernel")
 

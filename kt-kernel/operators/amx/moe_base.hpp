@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -219,6 +220,19 @@ class AMX_MOE_BASE {
   void* down_ba_pool_ = nullptr;
   void* down_bc_pool_ = nullptr;
 
+  // Contiguous 64B-aligned forward BufferB pools (populated ONLY when
+  // config_.full_weight_packed == true; backing storage is owned by
+  // packed_weight_mmap_slab_ or owned_weight_buffers_ which outlive views).
+  void* gate_bb_pool_ = nullptr;
+  void* up_bb_pool_ = nullptr;
+  void* down_bb_pool_ = nullptr;
+  size_t gate_bb_expert_bytes_ = 0;
+  size_t up_bb_expert_bytes_ = 0;
+  size_t down_bb_expert_bytes_ = 0;
+  size_t gate_bb_pool_bytes_ = 0;
+  size_t up_bb_pool_bytes_ = 0;
+  size_t down_bb_pool_bytes_ = 0;
+
   GeneralMOEConfig config_;
   using input_t = ggml_bf16_t;
   using output_t = float;
@@ -281,16 +295,31 @@ class AMX_MOE_BASE {
     const size_t up_req = buffer_b_required_size(config_.intermediate_size, config_.hidden_size);
     const size_t down_req = buffer_b_required_size(config_.hidden_size, config_.intermediate_size);
 
+    gate_bb_expert_bytes_ = MmapSlabOwner::align_up_checked(gate_req, MmapSlabOwner::kAlign);
+    up_bb_expert_bytes_ = MmapSlabOwner::align_up_checked(up_req, MmapSlabOwner::kAlign);
+    down_bb_expert_bytes_ = MmapSlabOwner::align_up_checked(down_req, MmapSlabOwner::kAlign);
+
     if (config_.packed_weight_allocator_mode == static_cast<int>(PackedWeightAllocatorMode::MmapSlab)) {
-      const size_t gate_aligned = MmapSlabOwner::align_up_checked(gate_req, MmapSlabOwner::kAlign);
-      const size_t up_aligned = MmapSlabOwner::align_up_checked(up_req, MmapSlabOwner::kAlign);
-      const size_t down_aligned = MmapSlabOwner::align_up_checked(down_req, MmapSlabOwner::kAlign);
-      const size_t per_expert = MmapSlabOwner::add_checked(MmapSlabOwner::add_checked(gate_aligned, up_aligned), down_aligned);
+      const size_t per_expert =
+          MmapSlabOwner::add_checked(MmapSlabOwner::add_checked(gate_bb_expert_bytes_, up_bb_expert_bytes_),
+                                     down_bb_expert_bytes_);
       const size_t total_slab_bytes = MmapSlabOwner::mul_checked(per_expert, static_cast<size_t>(config_.expert_num));
       packed_weight_mmap_slab_.allocate(total_slab_bytes);
       packed_weight_owner_generation_ = packed_weight_mmap_slab_.generation;
     } else {
       packed_weight_owner_generation_ = next_packed_weight_owner_generation();
+    }
+
+    if (config_.full_weight_packed) {
+      // ONLY packed mode carves/allocates projection-contiguous pools
+      // (gate[0..E-1], up[0..E-1], down[0..E-1]).
+      // Legacy mode keeps the exact original expert-interleaved allocation order.
+      gate_bb_pool_bytes_ = MmapSlabOwner::mul_checked(gate_bb_expert_bytes_, static_cast<size_t>(config_.expert_num));
+      up_bb_pool_bytes_ = MmapSlabOwner::mul_checked(up_bb_expert_bytes_, static_cast<size_t>(config_.expert_num));
+      down_bb_pool_bytes_ = MmapSlabOwner::mul_checked(down_bb_expert_bytes_, static_cast<size_t>(config_.expert_num));
+      gate_bb_pool_ = allocate_weight_buffer(gate_bb_pool_bytes_);
+      up_bb_pool_ = allocate_weight_buffer(up_bb_pool_bytes_);
+      down_bb_pool_ = allocate_weight_buffer(down_bb_pool_bytes_);
     }
 
     for (size_t i = 0; i < config_.expert_num; i++) {
@@ -300,13 +329,20 @@ class AMX_MOE_BASE {
       down_ba_.push_back(make_buffer_a(config_.max_len, config_.intermediate_size, nullptr));
       down_bc_.push_back(make_buffer_c(config_.max_len, config_.hidden_size, nullptr));
 
-      void* gate_bb_ptr = allocate_weight_buffer(gate_req);
+      void* gate_bb_ptr = nullptr;
+      void* up_bb_ptr = nullptr;
+      void* down_bb_ptr = nullptr;
+      if (config_.full_weight_packed) {
+        gate_bb_ptr = gate_bb_pool_ ? static_cast<uint8_t*>(gate_bb_pool_) + i * gate_bb_expert_bytes_ : nullptr;
+        up_bb_ptr = up_bb_pool_ ? static_cast<uint8_t*>(up_bb_pool_) + i * up_bb_expert_bytes_ : nullptr;
+        down_bb_ptr = down_bb_pool_ ? static_cast<uint8_t*>(down_bb_pool_) + i * down_bb_expert_bytes_ : nullptr;
+      } else {
+        gate_bb_ptr = allocate_weight_buffer(gate_req);
+        up_bb_ptr = allocate_weight_buffer(up_req);
+        down_bb_ptr = allocate_weight_buffer(down_req);
+      }
       gate_bb_.push_back(make_buffer_b(config_.intermediate_size, config_.hidden_size, gate_bb_ptr));
-
-      void* up_bb_ptr = allocate_weight_buffer(up_req);
       up_bb_.push_back(make_buffer_b(config_.intermediate_size, config_.hidden_size, up_bb_ptr));
-
-      void* down_bb_ptr = allocate_weight_buffer(down_req);
       down_bb_.push_back(make_buffer_b(config_.hidden_size, config_.intermediate_size, down_bb_ptr));
     }
 
@@ -336,6 +372,23 @@ class AMX_MOE_BASE {
   }
 
   ~AMX_MOE_BASE() { shared_mem_buffer_numa.dealloc(tp_part_idx, this); }
+
+  std::pair<void*, size_t> forward_weight_pool_ptr(int proj) const {
+    if (!config_.full_weight_packed) {
+      throw std::runtime_error("forward_weight_pool_ptr requires full_weight_packed=true");
+    }
+    if (proj == 0) return {gate_bb_pool_, gate_bb_pool_bytes_};
+    if (proj == 1) return {up_bb_pool_, up_bb_pool_bytes_};
+    if (proj == 2) return {down_bb_pool_, down_bb_pool_bytes_};
+    throw std::invalid_argument("invalid proj index");
+  }
+
+  size_t forward_weight_expert_bytes_for(int proj) const {
+    if (proj == 0) return gate_bb_expert_bytes_;
+    if (proj == 1) return up_bb_expert_bytes_;
+    if (proj == 2) return down_bb_expert_bytes_;
+    throw std::invalid_argument("invalid proj index");
+  }
 
   void warm_up() {
     int qlen = config_.max_len;

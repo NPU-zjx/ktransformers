@@ -144,7 +144,10 @@ class MasterAdamW(AdamW):
         for key, dtype in expected.items():
             slot = state.get(key)
             if not torch.is_tensor(slot) or slot.shape != p.shape or slot.dtype != dtype:
-                raise ValueError(f"Invalid optimizer {key}: expected shape {tuple(p.shape)} and {dtype}")
+                got_shape = tuple(slot.shape) if torch.is_tensor(slot) else None
+                raise ValueError(
+                    f"Invalid optimizer {key} layout/shape mismatch: expected shape {tuple(p.shape)} and {dtype}, got {got_shape}"
+                )
 
     def _step_blocks(self, group, p, grad, *, fused=False):
         """Use bounded FP32 update scratch, including for BF16 weights and moments."""
@@ -346,6 +349,8 @@ class MasterAdamW(AdamW):
                     continue
                 prepared = {k: v.to(p.device) if torch.is_tensor(v) and k != "step" else v
                             for k, v in entry.items()}
+                if "step" not in entry:
+                    raise ValueError("Missing required CPU optimizer step state")
                 prepared["step"] = _normalize_cpu_step(_local(entry["step"]))
                 if "master" in prepared:
                     live_flat = _local(p.detach()).view(-1)
