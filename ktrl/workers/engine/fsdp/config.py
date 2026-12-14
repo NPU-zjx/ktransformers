@@ -21,6 +21,7 @@ def plan_update_optimization(raw, kt_num_threads: int):
         "compute_copy_audit_mode",
         "audit_sample_elements",
         "profile_update",
+        "clip_impl",
     ))
     clip_threads = cfg.get("clip_threads", None)
     if clip_threads is not None:
@@ -46,7 +47,13 @@ def plan_update_optimization(raw, kt_num_threads: int):
     )
     sample_elems = integer(cfg.get("audit_sample_elements", 64), f"{label}.audit_sample_elements", 4, 1024)
     profile_update = _boolean(cfg.get("profile_update", False), f"{label}.profile_update")
+    clip_impl = require(
+        cfg.get("clip_impl", "legacy"),
+        f"{label}.clip_impl",
+        ("legacy", "joint_sumsq"),
+    )
     return {
+        "clip_impl": clip_impl,
         "clip_threads": clip_threads,
         "optimizer_threads": opt_threads if opt_threads is not None else kt_num_threads,
         "configured_optimizer_threads": opt_threads,

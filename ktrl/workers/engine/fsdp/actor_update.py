@@ -39,6 +39,7 @@ from ktrl.weights.projection_stream import (
     wait_projection_export,
 )
 from .gradient_accumulation import GradientAccumulationTrainerMixin
+from .joint_clip import clip_grad_norm_joint_sumsq, resolve_rank_local_parameters
 from .residency import GPUStateParking, release_cuda_gradients, release_unused_router_weights
 from .train_breakdown import TrainBreakdownProfiler
 
@@ -858,6 +859,7 @@ class GRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
         sync_ns = time.perf_counter_ns() - sync_t0
 
         uopt = self.evidence.plan["actor"]["update_optimization"]
+        clip_impl = uopt.get("clip_impl", "legacy")
         clip_mode = uopt["clip_audit_mode"]
         sample_elems = uopt["audit_sample_elements"]
         owned = self.evidence.cpu_parameters
@@ -891,11 +893,36 @@ class GRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
                 expected_norm = total.sqrt().item()
                 coll_ns = time.perf_counter_ns() - coll_t0
 
+            cuda_avail = torch.cuda.is_available()
+            gpu_alloc_before = torch.cuda.memory_allocated() if cuda_avail else None
+            gpu_resv_before = torch.cuda.memory_reserved() if cuda_avail else None
+            gpu_max_alloc_before = torch.cuda.max_memory_allocated() if cuda_avail else None
+            gpu_max_resv_before = torch.cuda.max_memory_reserved() if cuda_avail else None
             nat_t0 = time.perf_counter_ns()
             nat_c0 = time.process_time_ns()
-            value = super()._clip_grad_norm(model)
+            joint_meta = None
+            if clip_impl == "joint_sumsq":
+                rank_local_parameters = resolve_rank_local_parameters(self, owned)
+                collective_device = (
+                    self.accelerator._fsdp2_grad_clip_collective_device(self.accelerator.device)
+                    if self.accelerator.is_fsdp2
+                    else self.accelerator.device
+                )
+                value, joint_meta = clip_grad_norm_joint_sumsq(
+                    model.parameters(),
+                    self.args.max_grad_norm,
+                    rank_local_parameters=rank_local_parameters,
+                    collective_device=collective_device,
+                    unscale_gradients=self.accelerator.unscale_gradients,
+                )
+            else:
+                value = super()._clip_grad_norm(model)
             native_ns = time.perf_counter_ns() - nat_t0
             native_cpu_ns = time.process_time_ns() - nat_c0
+            gpu_alloc_after = torch.cuda.memory_allocated() if cuda_avail else None
+            gpu_resv_after = torch.cuda.memory_reserved() if cuda_avail else None
+            gpu_max_alloc_after = torch.cuda.max_memory_allocated() if cuda_avail else None
+            gpu_max_resv_after = torch.cuda.max_memory_reserved() if cuda_avail else None
 
             self.grad_norm = float(value.item())
             if not 0 <= self.grad_norm < float("inf"):
@@ -907,6 +934,16 @@ class GRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
             else:
                 proof = verify_clip_sampled(rows, self.grad_norm, self.args.max_grad_norm)
             proof["clip_threads_active"] = thread_info["active_threads"]
+            proof["clip_impl"] = clip_impl
+            if joint_meta is not None:
+                proof["fallback_tensors"] = joint_meta["fallback_tensors"]
+                if joint_meta["fallback_tensors"]:
+                    proof["fallback_tensor_details"] = joint_meta["fallback_tensor_details"]
+                proof["cpu_bf16_sumsq_tensors"] = joint_meta["cpu_bf16_sumsq_tensors"]
+                proof["gpu_tensors_counted"] = joint_meta["gpu_tensors_counted"]
+                proof["gpu_replicated_skipped"] = joint_meta["gpu_replicated_skipped"]
+            else:
+                proof["fallback_tensors"] = 0
             save(self.evidence.out / f'joint-clip-rank{dist.get_rank()}.json', proof)
             post_ns = time.perf_counter_ns() - post_t0
 
@@ -928,6 +965,17 @@ class GRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
             up.set_duration("clip_postcheck", post_ns)
             up.meta["clip_threads_active"] = thread_info["active_threads"]
             up.meta["clip_threads_previous"] = thread_info["previous_threads"]
+            up.meta["clip_impl"] = clip_impl
+            up.meta["clip_fallback_tensors"] = joint_meta["fallback_tensors"] if joint_meta is not None else 0
+            if cuda_avail:
+                up.meta["clip_gpu_allocated_before"] = gpu_alloc_before
+                up.meta["clip_gpu_allocated_after"] = gpu_alloc_after
+                up.meta["clip_gpu_reserved_before"] = gpu_resv_before
+                up.meta["clip_gpu_reserved_after"] = gpu_resv_after
+                up.meta["clip_gpu_max_allocated_before"] = gpu_max_alloc_before
+                up.meta["clip_gpu_max_allocated_after"] = gpu_max_alloc_after
+                up.meta["clip_gpu_max_reserved_before"] = gpu_max_resv_before
+                up.meta["clip_gpu_max_reserved_after"] = gpu_max_resv_after
         return value
 
 
