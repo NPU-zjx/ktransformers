@@ -131,7 +131,25 @@ def plan_actor(config, placement):
     )
     if "bf16_restore_threads" in config and config["bf16_restore_threads"] is None:
         raise ValueError(f"{label}.bf16_restore_threads must be a positive integer when specified")
-    publication = fields(config.get("publication", {}), f"{label}.publication", ("producer_hash_workers",))
+    publication = fields(
+        config.get("publication", {}),
+        f"{label}.publication",
+        ("producer_hash_workers", "mode", "nonexpert_transport"),
+    )
+    pub_mode = require(
+        publication.get("mode", "audit"),
+        f"{label}.publication.mode",
+        ("audit", "production"),
+    )
+    nonexpert_transport = require(
+        publication.get("nonexpert_transport", "disk"),
+        f"{label}.publication.nonexpert_transport",
+        ("disk", "shm"),
+    )
+    if nonexpert_transport == "shm" and not streaming:
+        raise ValueError(
+            f"{label}.publication.nonexpert_transport='shm' requires stream_cpu_expert_publication=true"
+        )
     configured_workers = validate_workers(publication.get("producer_hash_workers", 1))
     hash_workers, hash_source = resolve_hash_workers(configured_workers)
     if hash_source != "environment":
@@ -157,7 +175,12 @@ def plan_actor(config, placement):
     if retire_bf16 and modes["cpu_expert"]["adam_state_dtype"] != "float32":
         raise ValueError("retire_actor_bf16_compute_copy requires CPU expert FP32 Adam m/v")
     return {
-        "publication": {"producer_hash_workers": hash_workers, "producer_hash_workers_source": hash_source},
+        "publication": {
+            "mode": pub_mode,
+            "nonexpert_transport": nonexpert_transport,
+            "producer_hash_workers": hash_workers,
+            "producer_hash_workers_source": hash_source,
+        },
         "update_optimization": update_opt,
         "reclaim_actor_packed_pages": reclaim_packed,
         "retire_actor_bf16_compute_copy": retire_bf16,

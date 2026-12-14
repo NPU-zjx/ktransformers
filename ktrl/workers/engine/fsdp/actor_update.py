@@ -32,6 +32,7 @@ from .cpu_residency import (
 )
 from .bounded_model_save import save_bounded_model
 from ktrl.weights.publication_trace import profiled
+from ktrl.weights.nonexpert_shm import cleanup_nonexpert_shm
 from ktrl.weights.projection_stream import (
     cancel_projection_export,
     export_projection_index,
@@ -369,6 +370,7 @@ class Evidence(TrainerCallback):
                     )
                 if dist.get_rank() == 0 and getattr(self, "projection_checkpoint", None) is not None:
                     cancel_projection_export(self.projection_checkpoint)
+                    cleanup_nonexpert_shm(self.projection_checkpoint)
                 self.projection_checkpoint = None
                 dist.barrier()
                 self.event("actor_stopped_before_release", round_step=self.round_index, stop=stop_info)
@@ -376,6 +378,7 @@ class Evidence(TrainerCallback):
             if ready_path.is_file():
                 if dist.get_rank() == 0 and getattr(self, "projection_checkpoint", None) is not None:
                     cancel_projection_export(self.projection_checkpoint)
+                    cleanup_nonexpert_shm(self.projection_checkpoint)
                 self.projection_checkpoint = None
                 raise RuntimeError(
                     f"Protocol violation: {ready_path} arrived before post-publication release {release_path}"
@@ -383,6 +386,7 @@ class Evidence(TrainerCallback):
             if time.monotonic() >= deadline:
                 if dist.get_rank() == 0 and getattr(self, "projection_checkpoint", None) is not None:
                     cancel_projection_export(self.projection_checkpoint)
+                    cleanup_nonexpert_shm(self.projection_checkpoint)
                 self.projection_checkpoint = None
                 raise TimeoutError(f"Timed out waiting for post-publication release request {release_path}")
             time.sleep(0.05)
@@ -415,13 +419,16 @@ class Evidence(TrainerCallback):
                 expected_nonce = get_projection_server_nonce(self.projection_checkpoint)
                 if expected_nonce is not None and req["publication_nonce"] != expected_nonce:
                     cancel_projection_export(self.projection_checkpoint)
+                    cleanup_nonexpert_shm(self.projection_checkpoint)
                     raise RuntimeError(
                         f"Publication nonce mismatch: request={req['publication_nonce']!r} vs "
                         f"server={expected_nonce!r}"
                     )
                 wait_projection_export(self.projection_checkpoint)
+                cleanup_nonexpert_shm(self.projection_checkpoint)
             except BaseException as exc:
                 cancel_projection_export(getattr(self, "projection_checkpoint", None))
+                cleanup_nonexpert_shm(getattr(self, "projection_checkpoint", None))
                 proj_error[0] = repr(exc)
         # Clear on ALL ranks so Round-2 entry never diverges on dist.barrier() across ranks.
         self.projection_checkpoint = None
@@ -518,6 +525,7 @@ class Evidence(TrainerCallback):
                         raise RuntimeError("Controller stop refers to a different Actor step")
                     if dist.get_rank() == 0 and getattr(self, "projection_checkpoint", None) is not None:
                         cancel_projection_export(self.projection_checkpoint)
+                    cleanup_nonexpert_shm(self.projection_checkpoint)
                     self.projection_checkpoint = None
                     dist.barrier()
                     control.should_training_stop = True
@@ -530,6 +538,7 @@ class Evidence(TrainerCallback):
             if getattr(self, 'projection_checkpoint', None) is not None:
                 if dist.get_rank() == 0:
                     wait_projection_export(self.projection_checkpoint)
+                cleanup_nonexpert_shm(self.projection_checkpoint)
                 dist.barrier()
                 self.projection_checkpoint = None
             if trainer.rollout_state_parking.parked:
@@ -655,18 +664,22 @@ class GRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
                 raise RuntimeError('M4 BF16 wire dtype is verified for Qwen3MoeForCausalLM only')
             checkpoint = Path(self.args.output_dir) / f'checkpoint-{self.state.global_step}'
             error = [None]
+            pub_cfg = self.evidence.plan['actor']['publication']
+            pub_mode = pub_cfg.get('mode', 'audit')
+            ne_transport = pub_cfg.get('nonexpert_transport', 'disk')
             if dist.get_rank() == 0:
                 try:
                     export_projection_index(
                         model._kt_wrappers, checkpoint, self.state.global_step,
-                        producer_hash_workers=self.evidence.plan['actor']['publication']['producer_hash_workers'],
+                        producer_hash_workers=pub_cfg['producer_hash_workers'],
+                        mode=pub_mode,
                     )
                 except Exception as exc:
                     error[0] = repr(exc)
             dist.broadcast_object_list(error, src=0)
             if error[0]:
                 raise RuntimeError('Cannot create expert projection owner: ' + error[0])
-            saved = save_bounded_model(model, checkpoint, wire_bf16=True)
+            saved = save_bounded_model(model, checkpoint, wire_bf16=True, transport=ne_transport)
             if dist.get_rank() == 0:
                 self.state.save_to_json(str(checkpoint/'trainer_state.json'))
                 model.config.save_pretrained(str(checkpoint))
@@ -1160,7 +1173,7 @@ def finish_round(trainer, evidence, model, *, model_only, synchronize=False, che
         checkpoint = folder/f"trainer/checkpoint-{evidence.target_step}"
         for key in ("kt_full_experts.index.json", "trainer_state.json"):
             assert (checkpoint/key).is_file(), key
-        assert any(checkpoint.glob("model*.safetensors")), "Missing nonexpert weights"
+        assert any(checkpoint.glob("model*.safetensors")) or (checkpoint / "kt_nonexpert_shm.index.json").is_file(), "Missing nonexpert weights"
         for key in ("kt_optimizer.index.json", "scheduler.pt"):
             assert (checkpoint/key).is_file() != model_only, key
         save(folder/"accepted.json",dict(world=world,updates=evidence.target_step-evidence.start_step,roles=[x["role"] for x in all_records],

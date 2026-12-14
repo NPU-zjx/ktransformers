@@ -332,21 +332,68 @@ def service(config,folder,plan):
         save(folder/'exit.json',dict(pid=proc.pid,exit_code=proc.returncode))
 
 
+def _pid_is_dead_or_zombie(worker_pid: int) -> bool:
+    stat_path = Path(f"/proc/{worker_pid}/stat")
+    try:
+        stat_text = stat_path.read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    rparen = stat_text.rfind(")")
+    if rparen != -1 and rparen + 2 < len(stat_text):
+        state = stat_text[rparen + 2]
+        if state in ("Z", "X"):
+            return True
+    try:
+        os.kill(worker_pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
 def monitor_publication_failure(folder,pid,stop):
-    """A failed TP worker may leave HTTP awaiting a reply; stop its owned server."""
-    while not stop.wait(.2):
+    """A failed or SIGKILLed TP worker may leave HTTP/peers blocked; stop its owned server."""
+    while not stop.wait(.1):
         failures=list(folder.glob('publication-failed-rank*.json'))
-        if not failures:continue
-        path=Path(f'/proc/{pid}/cmdline')
-        if not path.exists():return
-        command=path.read_bytes().split(b'\0')
-        launch=json.loads((folder/'launch.json').read_text())
-        assert launch['name'].encode() in command and os.getpgid(pid)==pid,'Service identity changed'
-        save(folder/'failure-supervisor.json',dict(pid=pid,signal='SIGQUIT',
-            reason='Publication worker failed; unblock HTTP and stop owned process tree',
-            failures=[p.name for p in failures],time_unix_ns=time.time_ns()))
-        os.kill(pid,signal.SIGQUIT)
-        return
+        if failures:
+            path=Path(f'/proc/{pid}/cmdline')
+            if not path.exists():return
+            raw_cmd=path.read_bytes()
+            if not raw_cmd:return
+            command=raw_cmd.split(b'\0')
+            launch=json.loads((folder/'launch.json').read_text())
+            assert launch['name'].encode() in command and os.getpgid(pid)==pid,'Service identity changed'
+            save(folder/'failure-supervisor.json',dict(pid=pid,signal='SIGQUIT',
+                reason='Publication worker failed; unblock HTTP and stop owned process tree',
+                failures=[p.name for p in failures],time_unix_ns=time.time_ns()))
+            os.kill(pid,signal.SIGQUIT)
+            return
+        dead_workers = []
+        for pid_file in sorted(folder.glob('tp-worker-rank*.pid')):
+            try:
+                info = json.loads(pid_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            worker_pid = info.get("pid")
+            if isinstance(worker_pid, int) and worker_pid > 1 and _pid_is_dead_or_zombie(worker_pid):
+                dead_workers.append({"rank": info.get("rank"), "pid": worker_pid, "file": pid_file.name})
+        if dead_workers:
+            path=Path(f'/proc/{pid}/cmdline')
+            if not path.exists():return
+            raw_cmd=path.read_bytes()
+            if not raw_cmd:return
+            command=raw_cmd.split(b'\0')
+            launch=json.loads((folder/'launch.json').read_text())
+            assert launch['name'].encode() in command and os.getpgid(pid)==pid,'Service identity changed'
+            save(folder/'failure-supervisor.json',dict(pid=pid,signal='SIGKILL',
+                reason='TP worker process disappeared (SIGKILL/OOM); fail-stop entire rollout group',
+                dead_workers=dead_workers,time_unix_ns=time.time_ns()))
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            return
 
 
 def generate(client,folder,questions,inputs,policy,tp_size):
@@ -398,6 +445,11 @@ def retire_model_export(root, checkpoint, step, optimizer_step=None):
     if manifest["version_id"] != optimizer_step:
         raise ValueError(f"Unexpected checkpoint version at {checkpoint}")
     shards = [checkpoint / name for name in manifest["files"] if name.endswith(".safetensors")]
+    if manifest.get("nonexpert_transport") == "shm" and not shards:
+        save(checkpoint.parent.parent / "export-retired.json",
+             dict(step=step, manifest=str(checkpoint / "publication-manifest.json"),
+                  removed_files=[], nonexpert_transport="shm"))
+        return
     if not shards or any(p.resolve().parent != checkpoint or p.is_symlink() for p in shards):
         raise ValueError(f"Unsafe publication shards at {checkpoint}")
     for shard in shards:
@@ -589,8 +641,9 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                                     assert previous['optimizer_id']==latest['optimizer_id']
                         previous_checkpoint = checkpoint
                         checkpoint=current/f'actor/trainer/checkpoint-{actor_end}'
+                        pub_mode = plan["actor"]["publication"].get("mode", "audit")
                         with phase(current,'publication_manifest'):
-                            manifest_sha=build_manifest(checkpoint)
+                            manifest_sha=build_manifest(checkpoint, mode=pub_mode)
                         try:
                             with phase(current,'resume_publish'):
                                 save(current/'resume.json',client.call('/resume_memory_occupation',{},timeout=180))
@@ -604,9 +657,14 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                                     assert published['version']==str(checkpoint) and published['actor_step']==actor_end
                                     assert published['manifest_sha256']==manifest_sha
                                 layers = json.loads((checkpoint/'kt_full_experts.index.json').read_text())["layers"]
-                                for layer in layers:
-                                    verified=json.loads((out/f'service/cpu-verified-v{actor_end}-layer{layer}.json').read_text())
-                                    assert verified['packed_native_forward_relative_l2']<=.06
+                                if pub_mode == "audit":
+                                    for layer in layers:
+                                        verified=json.loads((out/f'service/cpu-verified-v{actor_end}-layer{layer}.json').read_text())
+                                        assert verified['packed_native_forward_relative_l2']<=.06
+                                else:
+                                    r0_pub = json.loads((out/f'service/published-v{actor_end}-rank0.json').read_text())
+                                    assert r0_pub['cpu_expert_layers'] == len(layers)
+                                    assert r0_pub['expert_gpu_staging_bytes'] == 0
                                 control_probe(client,out/'service',probe_prompt,f'v{actor_end}',plan['inputs']['seed'])
                                 import torch
                                 previous=torch.load(out/f'service/v{actor_start}-control-logits.pt',weights_only=True)
