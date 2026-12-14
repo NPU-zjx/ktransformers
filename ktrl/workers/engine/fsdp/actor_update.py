@@ -915,7 +915,7 @@ class GRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
         sync_ns = time.perf_counter_ns() - sync_t0
 
         uopt = self.evidence.plan["actor"]["update_optimization"]
-        clip_impl = uopt.get("clip_impl", "legacy")
+        clip_impl = uopt.get("clip_impl", "joint_sumsq")
         clip_mode = uopt["clip_audit_mode"]
         sample_elems = uopt["audit_sample_elements"]
         owned = self.evidence.cpu_parameters

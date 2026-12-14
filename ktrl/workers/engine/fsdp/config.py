@@ -48,7 +48,7 @@ def plan_update_optimization(raw, kt_num_threads: int):
     sample_elems = integer(cfg.get("audit_sample_elements", 64), f"{label}.audit_sample_elements", 4, 1024)
     profile_update = _boolean(cfg.get("profile_update", False), f"{label}.profile_update")
     clip_impl = require(
-        cfg.get("clip_impl", "legacy"),
+        cfg.get("clip_impl", "joint_sumsq"),
         f"{label}.clip_impl",
         ("legacy", "joint_sumsq"),
     )

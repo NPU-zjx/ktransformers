@@ -60,7 +60,7 @@ def _record_evidence(section: str, payload: dict) -> None:
 class JointSumsqConfigTest(unittest.TestCase):
     def test_clip_impl_defaults_and_validation(self):
         default_opt = plan_update_optimization({}, 48)
-        self.assertEqual(default_opt["clip_impl"], "legacy")
+        self.assertEqual(default_opt["clip_impl"], "joint_sumsq")
 
         joint_opt = plan_update_optimization({"clip_impl": "joint_sumsq"}, 48)
         self.assertEqual(joint_opt["clip_impl"], "joint_sumsq")

@@ -132,7 +132,9 @@ def resolve_rank_local_parameters(
     if not hasattr(trainer, attr_name):
         raise RuntimeError(
             f"clip_impl='joint_sumsq' requires trainer attribute {attr_name!r}, "
-            "but it is missing; refusing to silently omit rank-local CPU expert gradients."
+            "but it is missing; refusing to silently omit rank-local CPU expert gradients. "
+            "For a run without KT CPU experts, set "
+            "actor_rollout_ref.actor.update_optimization.clip_impl=legacy."
         )
     raw = getattr(trainer, attr_name)
     if raw is None:

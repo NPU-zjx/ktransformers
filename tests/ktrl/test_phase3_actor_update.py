@@ -37,6 +37,7 @@ class Phase3ActorUpdateTest(unittest.TestCase):
         self.assertEqual(uopt['compute_copy_audit_mode'], 'full')
         self.assertEqual(uopt['audit_sample_elements'], 64)
         self.assertFalse(uopt['profile_update'])
+        self.assertEqual(uopt['clip_impl'], 'joint_sumsq')
 
         custom = plan_actor({
             'update_optimization': {
