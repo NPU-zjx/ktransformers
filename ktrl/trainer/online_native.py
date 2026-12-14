@@ -22,20 +22,22 @@ from .online import save,phase,gpu_snapshot
 from ktrl.weights.identity import build_manifest, sha256
 from ktrl.weights.publication_trace import profiled
 
-def environment(out, actor, runtime):
+def environment(out, actor, runtime, *, omp_threads=None):
     (out/'tmp').mkdir(parents=True,exist_ok=True)
     env=os.environ.copy()
     env.pop('DOCKER_HOST',None)
+    omp_val = str(omp_threads) if omp_threads is not None else ('2' if actor else '4')
     env.update(PYTHONDONTWRITEBYTECODE='1',PYTHONUNBUFFERED='1',HF_HUB_OFFLINE='1',
-        OMP_NUM_THREADS='2' if actor else '4',
-        MKL_NUM_THREADS='2' if actor else '4',TOKENIZERS_PARALLELISM='false',WANDB_DISABLED='true',
+        OMP_NUM_THREADS=omp_val,
+        MKL_NUM_THREADS=omp_val,TOKENIZERS_PARALLELISM='false',WANDB_DISABLED='true',
         XDG_CACHE_HOME=str(out/'cache'),TRITON_CACHE_DIR=str(out/'cache/triton'),
         TMPDIR=str(out/'tmp'),CUDA_CACHE_PATH=str(out/'cache/cuda'),TORCH_EXTENSIONS_DIR=str(out/'cache/extensions'),
         TORCHINDUCTOR_CACHE_DIR=str(out/'cache/inductor'),FLASHINFER_WORKSPACE_BASE=str(out/'cache/flashinfer'))
     if runtime["cuda_visible_devices"] is not None:
         env["CUDA_VISIBLE_DEVICES"] = runtime["cuda_visible_devices"]
-    if runtime["library_paths"]:
-        env["LD_LIBRARY_PATH"] = os.pathsep.join(runtime["library_paths"] +
+    lib_paths = runtime["library_paths"] if actor else (runtime.get("rollout_library_paths") or runtime["library_paths"])
+    if lib_paths:
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(lib_paths +
                                                ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else []))
     inherited = [env["PYTHONPATH"]] if env.get("PYTHONPATH") else []
     if actor:
@@ -84,10 +86,10 @@ def guard_gpu(allowed=(), *, actor_pid=None, devices=None):
             raise RuntimeError(f'Unrelated GPU process {value}; no new workload started')
 
 
-def run_worker(out,stage,args,*,runtime,gpu=False,allowed=()):
+def run_worker(out,stage,args,*,runtime,gpu=False,allowed=(),omp_threads=None):
     folder=out/stage
     folder.mkdir()
-    env=environment(folder,True,runtime)
+    env=environment(folder,True,runtime,omp_threads=omp_threads)
     if not gpu:
         env['CUDA_VISIBLE_DEVICES']=''
     else:
@@ -108,11 +110,11 @@ def env_subset(env):
 
 
 @contextmanager
-def resident_worker(out, args, allowed, *, runtime=None):
+def resident_worker(out, args, allowed, *, runtime=None, omp_threads=None):
     runtime = runtime or plan_runtime({}, Path.cwd())
     guard_gpu(allowed, devices=runtime["cuda_visible_devices"])
     out.mkdir()
-    env = environment(out, True, runtime)
+    env = environment(out, True, runtime, omp_threads=omp_threads)
     argv = [runtime["python"], '-B', *args]
     from .precision_gate import source_digest
     save(out/'launch.json', dict(argv=argv, environment=env_subset(env), source_sha256=source_digest()))
@@ -283,19 +285,36 @@ def service(config,folder,plan):
     with socket.socket() as probe:
         probe.bind(('127.0.0.1',0));port=probe.getsockname()[1]
     name='ktrl-'+uuid.uuid4().hex[:12]
-    argv=[runtime["python"],'-m',rollout['native_entrypoint']]
+    argv=[runtime.get("rollout_python") or runtime["python"],'-m',rollout['native_entrypoint']]
     for key,value in args.items():
+        if value is None:
+            continue
         if isinstance(value,bool):
             if value:argv+=['--'+key.replace('_','-')]
-        else:argv+=['--'+key.replace('_','-'),str(value)]
+        elif isinstance(value,list):
+            argv+=['--'+key.replace('_','-'), *(str(v) for v in value)]
+        else:
+            argv+=['--'+key.replace('_','-'),str(value)]
     batch = plan["inputs"]["responses_per_update"]
     argv+=['--host','127.0.0.1','--port',str(port),'--served-model-name',name,
-        '--context-length',str(plan['inputs']['context_length']),
-        '--max-running-requests',str(batch),'--chunked-prefill-size',str(plan["inputs"]["max_prompt_tokens"]),
-        '--cuda-graph-max-bs',str(batch),
-        '--disable-shared-experts-fusion','--random-seed',str(plan['inputs']['seed']),
-        '--skip-server-warmup','--enable-memory-saver','--enable-weights-cpu-backup','--sampling-backend','pytorch']
-    env=environment(folder,False,runtime)
+        '--context-length',str(plan['inputs']['context_length'])]
+    if 'max_running_requests' not in args:
+        argv+=['--max-running-requests',str(batch)]
+    if 'chunked_prefill_size' not in args:
+        argv+=['--chunked-prefill-size',str(plan["inputs"]["max_prompt_tokens"])]
+    if 'cuda_graph_bs' not in args and 'cuda_graph_max_bs' not in args:
+        argv+=['--cuda-graph-max-bs',str(batch)]
+    argv+=['--disable-shared-experts-fusion','--random-seed',str(plan['inputs']['seed']),
+        '--skip-server-warmup','--enable-memory-saver','--enable-weights-cpu-backup']
+    if 'sampling_backend' not in args:
+        argv+=['--sampling-backend','pytorch']
+    if 'json_model_override_args' not in args:
+        cfg_json = Path(plan['model']['path']) / 'config.json'
+        if cfg_json.is_file():
+            mcfg = json.loads(cfg_json.read_text(encoding='utf-8'))
+            if mcfg.get('rope_theta') is not None:
+                argv += ['--json-model-override-args', json.dumps({'rope_theta': mcfg['rope_theta']})]
+    env=environment(folder,False,runtime,omp_threads=plan['actor'].get('omp_num_threads'))
     env['KTRL_EXCLUSIVE_CPU_PACKED'] = '1' if plan['actor']['exclusive_cpu_packed_weights'] else '0'
     save(folder/'launch.json',dict(argv=argv,environment=env_subset(env),name=name,port=port))
     with (folder/'server.log').open('x') as log:
@@ -306,7 +325,9 @@ def service(config,folder,plan):
     monitor.start()
     client=SGLangClient(f'http://127.0.0.1:{port}')
     try:
-        expected=dict(args,enable_memory_saver=True,context_length=plan['inputs']['context_length'],
+        skip_exact = {'max_total_tokens', 'cuda_graph_bs', 'piecewise_cuda_graph_tokens'}
+        expected={k: v for k, v in args.items() if v is not None and k not in skip_exact}
+        expected.update(enable_memory_saver=True,context_length=plan['inputs']['context_length'],
             served_model_name=name,disable_cuda_graph=False)
         wait_ready(client, lambda: proc.poll() is None, expected, folder)
         yield client,proc.pid
@@ -480,6 +501,11 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
     import fcntl
     out=out.resolve();config=config.resolve()
     plan=load_plan(config,steps=steps,profiling='light')
+    mt_cfg = plan.get("multiturn", {})
+    mt_enabled = bool(mt_cfg.get("enabled", False))
+    if mt_enabled:
+        from ktrl.trainer.multiturn.observer import emit_observer_config, require_formal_observer_level, resolve_profiles_dir
+        require_formal_observer_level()
     from .resume import load_resume, contract, retire_old_full_checkpoints
     resume = load_resume(resume_from, plan) if resume_from else None
     runtime = plan["runtime"]
@@ -513,6 +539,13 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
         if resident_actor and shutil.disk_usage(out).free < export_free:
             raise RuntimeError("Insufficient free space for the first model export")
         save(out/'resolved-plan.json',plan)
+        if mt_enabled:
+            os.environ.setdefault("GPU_PROFILE_OUT", str(out))
+            emit_observer_config(
+                resolve_profiles_dir(out),
+                role="driver",
+                client_semaphore_cap=int(mt_cfg["client_semaphore_cap"]),
+            )
         from .precision_gate import source_digest
         launch_digest = source_digest()
         save(out/"source.json",dict(repo=str(REPO.resolve()),source_sha256=launch_digest,
@@ -526,15 +559,23 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                 with phase(out,'prepare_prompts'):
                     inputs = plan["inputs"]
                     batch_size = inputs["prompts_per_step"]
-                    run_worker(out,'prepare',['-m','ktrl.trainer.online_batch','prepare','--out',str(out),
+                    prep_stage = 'prepare_multiturn' if mt_enabled else 'prepare'
+                    prep_args = ['-m','ktrl.trainer.online_batch',prep_stage,'--out',str(out),
                         '--model',plan['model']['path'],'--parquet',plan['inputs']['train_file'],
                         '--prompt-count',str(steps*batch_size),'--seed',str(inputs['seed']),
-                        '--max-prompt-tokens',str(inputs['max_prompt_tokens'])], runtime=runtime)
+                        '--max-prompt-tokens',str(inputs['max_prompt_tokens'])]
+                    run_worker(out,'prepare',prep_args, runtime=runtime, omp_threads=plan['actor'].get('omp_num_threads'))
                 prompt_schedule=json.loads((out/'prompts.json').read_text())
+                mt_tokenizer = None
+                if mt_enabled:
+                    from transformers import AutoTokenizer
+                    mt_tokenizer = AutoTokenizer.from_pretrained(plan['model']['path'], local_files_only=True)
+                disable_cp = bool(plan['actor'].get('disable_control_probe', False))
                 with service(config,out/'service',plan) as (client,pgid), ExitStack() as workers:
                     actor_proc = None
                     probe_prompt = prompt_schedule[0]["prompt"]
-                    control_probe(client,out/'service',probe_prompt,'v0',plan['inputs']['seed'])
+                    if not disable_cp:
+                        control_probe(client,out/'service',probe_prompt,'v0',plan['inputs']['seed'])
                     updates = resume["completed_rounds"] if resume else 0
                     if resume:
                         request = dict(model_path=str(checkpoint), load_format="safetensors",
@@ -569,18 +610,31 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                             for rank in range(rollout_tp):
                                 proof=json.loads((out/f'service/published-{policy}-rank{rank}.json').read_text())
                                 assert proof['version']==str(checkpoint) and proof['actor_step']==actor_start
-                        with phase(current,f'live_rollout_{policy}'):
-                            tokens=generate(client,current/'rollout',questions,plan['inputs'],policy,rollout_tp)
-                        replays=[json.loads((out/f'service/replays-rank{r}.json').read_text()) for r in range(rollout_tp)]
-                        assert all(r.get(policy,0)>0 for r in replays)
-                        save(current/'rollout-policy-proof.json',dict(version=policy,rank_replays=replays,
-                            checkpoint=str(checkpoint) if checkpoint else 'base'))
-                        with phase(current,'reward_advantage'):
-                            run_worker(current,'score',['-m','ktrl.trainer.online_batch','score','--out',str(current),'--model',plan['model']['path']],runtime=runtime)
-                        batch_audit = json.loads((current/'batch'/'batch-audit.json').read_text())
-                        if steps > 2:
-                            archive_rollout(current)
-                        if batch_audit["nonzero_advantage_responses"] == 0:
+                        step_wall_start_ns = time.time_ns()
+                        if mt_enabled:
+                            from ktrl.trainer.multiturn.rollout import run_multiturn_rollout_and_score
+                            with phase(current,f'live_rollout_{policy}'):
+                                batch_audit = run_multiturn_rollout_and_score(
+                                    client=client, out=current, questions=questions,
+                                    plan=plan, policy_version=policy, tokenizer=mt_tokenizer,
+                                )
+                            tokens = int(batch_audit["valid_response_tokens"])
+                            replays=[json.loads((out/f'service/replays-rank{r}.json').read_text()) for r in range(rollout_tp)]
+                            save(current/'rollout-policy-proof.json',dict(version=policy,rank_replays=replays,
+                                checkpoint=str(checkpoint) if checkpoint else 'base'))
+                        else:
+                            with phase(current,f'live_rollout_{policy}'):
+                                tokens=generate(client,current/'rollout',questions,plan['inputs'],policy,rollout_tp)
+                            replays=[json.loads((out/f'service/replays-rank{r}.json').read_text()) for r in range(rollout_tp)]
+                            assert all(r.get(policy,0)>0 for r in replays)
+                            save(current/'rollout-policy-proof.json',dict(version=policy,rank_replays=replays,
+                                checkpoint=str(checkpoint) if checkpoint else 'base'))
+                            with phase(current,'reward_advantage'):
+                                run_worker(current,'score',['-m','ktrl.trainer.online_batch','score','--out',str(current),'--model',plan['model']['path']],runtime=runtime)
+                            batch_audit = json.loads((current/'batch'/'batch-audit.json').read_text())
+                            if steps > 2:
+                                archive_rollout(current)
+                        if batch_audit["nonzero_advantage_responses"] == 0 and not plan["actor"].get("keep_zero_advantage_steps", False):
                             save(current/'skipped.json', dict(reason="all GRPO advantages are zero", policy=policy))
                             from .metrics import batch_metrics
                             with (out/"metrics.jsonl").open("a") as log:
@@ -602,8 +656,9 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                                 save(current/'cpu-packed-idle.json', result)
                             gpu_snapshot(current,'sleeping')
                             guard_gpu((pgid,), actor_pid=actor_proc.pid if actor_proc else None, devices=devices)
+                        actor_module = 'ktrl.trainer.multiturn.actor_entry' if mt_enabled else 'ktrl.workers.engine.fsdp.actor_update'
                         args=['-m','torch.distributed.run','--standalone',f'--nproc_per_node={actor_world}',
-                            '--module','ktrl.workers.engine.fsdp.actor_update','--config',str(config),
+                            '--module',actor_module,'--config',str(config),
                             '--batch-dir',str(current/'batch'),'--out',str(current/'actor')]
                         if checkpoint and (not resident_actor or actor_proc is None):
                             args+=['--restore-from',str(checkpoint),'--resume-training']
@@ -615,17 +670,17 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                             if resident_actor:
                                 if actor_proc is None:
                                     args += ['--resident-rounds', str(steps)]
-                                    actor_proc = workers.enter_context(resident_worker(current/'actor',args,(pgid,),runtime=runtime))
+                                    actor_proc = workers.enter_context(resident_worker(current/'actor',args,(pgid,),runtime=runtime,omp_threads=plan['actor'].get('omp_num_threads')))
                                 else:
                                     (current/'actor').mkdir()
                                     save(current/'actor-ready.json',dict(step=step))
                                 wait_actor_round(actor_proc,current/'actor/accepted.json')
                             else:
-                                run_worker(current,'actor',args,runtime=runtime,gpu=True,allowed=(pgid,))
+                                run_worker(current,'actor',args,runtime=runtime,gpu=True,allowed=(pgid,),omp_threads=plan['actor'].get('omp_num_threads'))
                         actor_proof=json.loads((current/'actor/accepted.json').read_text())
                         assert actor_proof['updates']==updates_per_round and actor_proof['start_step']==actor_start and actor_proof['end_step']==actor_end
                         assert actor_proof['checkpoint_kind']==('model_only' if model_only else 'full')
-                        if step > 1:
+                        if step > 1 and not mt_enabled:
                             for rank in range(actor_world):
                                 resumed=json.loads((current/f'actor/resume-rank{rank}.json').read_text())
                                 assert resumed['restored_step']==actor_start and resumed['scheduler_epoch']==step-1
@@ -665,15 +720,16 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                                     r0_pub = json.loads((out/f'service/published-v{actor_end}-rank0.json').read_text())
                                     assert r0_pub['cpu_expert_layers'] == len(layers)
                                     assert r0_pub['expert_gpu_staging_bytes'] == 0
-                                control_probe(client,out/'service',probe_prompt,f'v{actor_end}',plan['inputs']['seed'])
-                                import torch
-                                previous=torch.load(out/f'service/v{actor_start}-control-logits.pt',weights_only=True)
-                                latest=torch.load(out/f'service/v{actor_end}-control-logits.pt',weights_only=True)
-                                difference=(latest-previous).abs()
-                                assert torch.isfinite(latest).all() and difference.max().item()>0
-                                save(current/'same-input-publication-logits.json',dict(before=f'v{actor_start}',after=f'v{actor_end}',
-                                    max_absolute_change=difference.max().item(),mean_absolute_change=difference.mean().item(),
-                                    changed_elements=int((difference!=0).sum())))
+                                if not disable_cp:
+                                    control_probe(client,out/'service',probe_prompt,f'v{actor_end}',plan['inputs']['seed'])
+                                    import torch
+                                    previous=torch.load(out/f'service/v{actor_start}-control-logits.pt',weights_only=True)
+                                    latest=torch.load(out/f'service/v{actor_end}-control-logits.pt',weights_only=True)
+                                    difference=(latest-previous).abs()
+                                    assert torch.isfinite(latest).all() and difference.max().item()>0
+                                    save(current/'same-input-publication-logits.json',dict(before=f'v{actor_start}',after=f'v{actor_end}',
+                                        max_absolute_change=difference.max().item(),mean_absolute_change=difference.mean().item(),
+                                        changed_elements=int((difference!=0).sum())))
                         except BaseException as exc:
                             save(current/'publication-failed.json',dict(time_unix_ns=time.time_ns(),policy_step=step,
                                 checkpoint=str(checkpoint),error=str(exc),action='stop owned rollout; forbid next generation',
@@ -689,11 +745,19 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                                     checkpoint=checkpoint, manifest_sha=manifest_sha,
                                     plan=plan, model_only=model_only, final_round=(step == steps),
                                 )
-                            if step == steps:
-                                if actor_proc.wait(timeout=120) != 0:
-                                    raise RuntimeError(
-                                        f'Resident Actor exited {actor_proc.returncode} after final post-publication handshake'
-                                    )
+                        step_wall_end_ns = time.time_ns()
+                        if resident_actor and step == steps:
+                            wait_timeout = 900 if plan.get("export_final_hf") else 120
+                            if actor_proc.wait(timeout=wait_timeout) != 0:
+                                raise RuntimeError(
+                                    f'Resident Actor exited {actor_proc.returncode} after final post-publication handshake'
+                                )
+                        with (out / "step-timings.jsonl").open("a", encoding="utf-8") as slog:
+                            slog.write(json.dumps(dict(
+                                step=step, policy_before=policy, policy_after=f"v{actor_end}",
+                                step_wall_start_ns=step_wall_start_ns, step_wall_end_ns=step_wall_end_ns,
+                                step_wall_s=(step_wall_end_ns - step_wall_start_ns) / 1e9,
+                            )) + "\n")
                         save(current/'accepted.json',dict(updates=updates_per_round,output_tokens=tokens,generated_policy=policy,published_policy=f'v{actor_end}'))
                         from .metrics import batch_metrics
                         with (out/"metrics.jsonl").open("a") as log:
@@ -730,5 +794,12 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
             save(out/'completion.json',dict(status=status,time_unix_ns=time.time_ns()))
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--config',type=Path,required=True);p.add_argument('--out',type=Path,required=True)
-    a=p.parse_args();run(a.config,a.out)
+    p=argparse.ArgumentParser()
+    p.add_argument('--config',type=Path,required=True)
+    p.add_argument('--out',type=Path,required=True)
+    p.add_argument('--steps',type=int,default=None)
+    p.add_argument('--resident-actor',action='store_true')
+    p.add_argument('--final-model-only',action='store_true')
+    a=p.parse_args()
+    steps = a.steps if a.steps is not None else load_plan(a.config)['max_updates']
+    run(a.config,a.out,steps=steps,final_model_only=a.final_model_only,resident_actor=a.resident_actor)

@@ -52,6 +52,8 @@ def policy_loss_sum(logp, old_logp, advantage, mask, clip_low=0.2, clip_high=0.2
     """Return a sum over valid response tokens for global token-mean normalization."""
     import torch
 
+    if not torch.any(mask):
+        return (logp.float() * 0.0).sum()
     ratio = (logp[mask].float() - old_logp[mask].detach().float()).clamp(-20, 20).exp()
     adv = advantage.expand_as(logp)[mask]
     unclipped = -adv * ratio

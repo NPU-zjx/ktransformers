@@ -168,7 +168,8 @@ def profile_windows(preset):
 
 
 def plan_runtime(config, recipe_dir):
-    fields(config, "runtime", ("python", "actor_pythonpath", "rollout_pythonpath", "library_paths",
+    fields(config, "runtime", ("python", "rollout_python", "actor_pythonpath", "rollout_pythonpath",
+                               "library_paths", "rollout_library_paths",
                                "cuda_visible_devices", "require_precision_gate", "export_min_free_gib",
                                "final_probe_tokens", "actor_cuda_allocator_conf"))
     interpreter = config.get("python", sys.executable)
@@ -178,8 +179,17 @@ def plan_runtime(config, recipe_dir):
     python = Path(os.path.abspath(recipe_dir / Path(interpreter).expanduser()))
     if not python.is_file():
         raise ValueError(f"runtime.python: missing interpreter {python}")
+    rollout_interp = config.get("rollout_python")
+    if rollout_interp is None:
+        rollout_python = python
+    else:
+        if not isinstance(rollout_interp, str) or not rollout_interp.strip():
+            raise ValueError("runtime.rollout_python must be a nonempty path")
+        rollout_python = Path(os.path.abspath(recipe_dir / Path(rollout_interp).expanduser()))
+        if not rollout_python.is_file():
+            raise ValueError(f"runtime.rollout_python: missing interpreter {rollout_python}")
     paths = {}
-    for key in ("actor_pythonpath", "rollout_pythonpath", "library_paths"):
+    for key in ("actor_pythonpath", "rollout_pythonpath", "library_paths", "rollout_library_paths"):
         values = config.get(key, [])
         if not isinstance(values, list):
             raise ValueError(f"runtime.{key} must be a list of directories")
@@ -202,7 +212,8 @@ def plan_runtime(config, recipe_dir):
     if actor_allocator is not None and (not isinstance(actor_allocator, str) or not actor_allocator.strip()):
         raise ValueError("runtime.actor_cuda_allocator_conf must be a nonempty string")
     return dict(actor_cuda_allocator_conf=actor_allocator,
-                python=str(python), cuda_visible_devices=devices, require_precision_gate=gate,
+                python=str(python), rollout_python=str(rollout_python),
+                cuda_visible_devices=devices, require_precision_gate=gate,
                 final_probe_tokens=integer(config.get("final_probe_tokens", 32), "runtime.final_probe_tokens", 2),
                 export_min_free_gib=integer(config.get("export_min_free_gib", 0),
                                             "runtime.export_min_free_gib", 0), **paths)
@@ -214,7 +225,7 @@ def _read_recipe(config_path):
         raw = yaml.load(path.read_text(encoding="utf-8"), Loader=RecipeLoader)
     except yaml.YAMLError as error:
         raise ValueError(f"{path}: {error}") from error
-    cfg = fields(raw, "recipe", ("algorithm", "actor_rollout_ref", "expert_placement", "critic", "data", "trainer", "profiling", "runtime", "reward"))
+    cfg = fields(raw, "recipe", ("algorithm", "actor_rollout_ref", "expert_placement", "critic", "data", "trainer", "profiling", "runtime", "reward", "multiturn"))
     group = fields(cfg.get("actor_rollout_ref"), "actor_rollout_ref", ("model", "rollout", "actor", "ref"))
     return path, cfg, group
 
@@ -227,11 +238,90 @@ def load_rollout_config(config_path):
     return plan_rollout(group.get("rollout", {}), model, path.parent, placement)
 
 
+def _plan_multiturn(raw, recipe_dir):
+    cfg = fields(
+        raw,
+        "multiturn",
+        (
+            "enabled",
+            "task",
+            "split",
+            "start_index",
+            "client_semaphore_cap",
+            "observer_level",
+            "formal_observer_dir",
+            "shared_tasks_dir",
+            "bundle",
+            "bridge_python",
+            "trace_dir",
+            "disable_kt_phase_profile",
+            "verify_param_change",
+        ),
+    )
+    enabled = cfg.get("enabled", False)
+    if type(enabled) is not bool:
+        raise ValueError("multiturn.enabled must be boolean")
+    if not enabled:
+        return {"enabled": False}
+    task = require(cfg.get("task"), "multiturn.task", ("ALFWorld", "ScienceWorld", "EnvScaler"))
+    split = cfg.get("split")
+    if not isinstance(split, str) or not split.strip():
+        raise ValueError("multiturn.split must be a nonempty string")
+    start_index = integer(cfg.get("start_index", 0), "multiturn.start_index", 0)
+    sem_cap = integer(cfg.get("client_semaphore_cap", 32), "multiturn.client_semaphore_cap", 1, 1024)
+    obs_level = require(cfg.get("observer_level", "formal"), "multiturn.observer_level", ("formal", "audit"))
+    def _opt_path(key, must_be_dir=False, must_be_file=False):
+        val = cfg.get(key)
+        if val is None:
+            return None
+        p = path_from(val, f"multiturn.{key}", recipe_dir)
+        if must_be_dir and not p.is_dir():
+            raise ValueError(f"multiturn.{key}: missing directory {p}")
+        if must_be_file and not p.is_file():
+            raise ValueError(f"multiturn.{key}: missing file {p}")
+        return str(p)
+    disable_kt_phase = cfg.get("disable_kt_phase_profile", True)
+    if type(disable_kt_phase) is not bool:
+        raise ValueError("multiturn.disable_kt_phase_profile must be boolean")
+    verify_param_change = cfg.get("verify_param_change", False)
+    if type(verify_param_change) is not bool:
+        raise ValueError("multiturn.verify_param_change must be boolean")
+    return {
+        "enabled": True,
+        "task": task,
+        "split": split,
+        "start_index": start_index,
+        "client_semaphore_cap": sem_cap,
+        "observer_level": obs_level,
+        "formal_observer_dir": _opt_path("formal_observer_dir", must_be_dir=True),
+        "shared_tasks_dir": _opt_path("shared_tasks_dir", must_be_dir=True),
+        "bundle": _opt_path("bundle", must_be_dir=True),
+        "bridge_python": _opt_path("bridge_python", must_be_file=True),
+        "trace_dir": str(path_from(cfg["trace_dir"], "multiturn.trace_dir", recipe_dir)) if cfg.get("trace_dir") else None,
+        "disable_kt_phase_profile": disable_kt_phase,
+        "verify_param_change": verify_param_change,
+    }
+
+
 def load_plan(config_path, *, steps=None, profiling=None):
     from ktrl.workers.engine.fsdp.config import plan_actor
 
     path, cfg, group = _read_recipe(config_path)
-    algorithm = fields(cfg.get("algorithm", {}), "algorithm", ("adv_estimator", "rollout_correction"))
+    algorithm = fields(
+        cfg.get("algorithm", {}),
+        "algorithm",
+        (
+            "adv_estimator",
+            "rollout_correction",
+            "clip_ratio_low",
+            "clip_ratio_high",
+            "clip_ratio_c",
+            "norm_adv_by_std_in_grpo",
+            "kl_in_reward",
+            "kl_loss",
+            "entropy_coeff",
+        ),
+    )
     estimator = require(algorithm.get("adv_estimator", "grpo"), "algorithm.adv_estimator", ("grpo",))
     correction = fields(algorithm.get("rollout_correction", {}), "algorithm.rollout_correction",
                         ("bypass_mode", "rollout_is", "rollout_is_threshold"))
@@ -244,16 +334,143 @@ def load_plan(config_path, *, steps=None, profiling=None):
     threshold = correction.get("rollout_is_threshold", 2.0)
     if type(threshold) not in (int, float) or not 0 < threshold < float("inf"):
         raise ValueError("rollout_is_threshold must be finite and positive")
+
+    def _finite_nonneg(val, label):
+        if type(val) not in (int, float) or not math.isfinite(val) or val < 0:
+            raise ValueError(f"{label} must be finite and nonnegative, got {val!r}")
+        return float(val)
+
+    clip_low = _finite_nonneg(algorithm.get("clip_ratio_low", 0.2), "algorithm.clip_ratio_low")
+    clip_high = _finite_nonneg(algorithm.get("clip_ratio_high", 0.28), "algorithm.clip_ratio_high")
+    clip_c = _finite_nonneg(algorithm.get("clip_ratio_c", 3.0), "algorithm.clip_ratio_c")
+    norm_adv = algorithm.get("norm_adv_by_std_in_grpo", True)
+    kl_in_reward = algorithm.get("kl_in_reward", False)
+    kl_loss = algorithm.get("kl_loss", False)
+    entropy_coeff = _finite_nonneg(algorithm.get("entropy_coeff", 0.0), "algorithm.entropy_coeff")
+    for bkey, bval in (("norm_adv_by_std_in_grpo", norm_adv), ("kl_in_reward", kl_in_reward), ("kl_loss", kl_loss)):
+        if type(bval) is not bool:
+            raise ValueError(f"algorithm.{bkey} must be boolean")
+    if kl_in_reward or kl_loss or entropy_coeff != 0.0:
+        raise ValueError("KTRL online GRPO currently requires kl_in_reward=false, kl_loss=false, entropy_coeff=0.0")
+    algorithm_params = {
+        "clip_ratio_low": clip_low,
+        "clip_ratio_high": clip_high,
+        "clip_ratio_c": clip_c,
+        "norm_adv_by_std_in_grpo": norm_adv,
+        "kl_in_reward": kl_in_reward,
+        "kl_loss": kl_loss,
+        "entropy_coeff": entropy_coeff,
+    }
+
+    multiturn = _plan_multiturn(cfg.get("multiturn", {}), path.parent)
     model = read_model(group.get("model"), path.parent)
     placement = shared_placement(cfg, group, model)
-    rollout = plan_rollout(group.get("rollout", {}), model, path.parent, placement)
-    actor = plan_actor(group.get("actor", {}), placement)
+
+    # Extract K4-0 rollout keys before delegating to untouched plan_rollout.
+    raw_rollout = dict(group.get("rollout", {}) or {})
+    rollout_k4_keys = (
+        "max_running_requests",
+        "max_total_tokens",
+        "chunked_prefill_size",
+        "attention_backend",
+        "sampling_backend",
+        "cuda_graph_bs",
+        "enable_piecewise_cuda_graph",
+        "piecewise_cuda_graph_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "enable_thinking",
+        "disable_radix_cache",
+    )
+    rollout_extra = {k: raw_rollout.pop(k) for k in rollout_k4_keys if k in raw_rollout}
+    rollout = plan_rollout(raw_rollout, model, path.parent, placement)
+    sargs = rollout["server_args"]
+    if "disable_radix_cache" in rollout_extra:
+        val = rollout_extra["disable_radix_cache"]
+        if type(val) is not bool:
+            raise ValueError("rollout.disable_radix_cache must be boolean")
+        sargs["disable_radix_cache"] = val
+    elif multiturn["enabled"]:
+        sargs["disable_radix_cache"] = False
+    if "max_running_requests" in rollout_extra:
+        sargs["max_running_requests"] = integer(rollout_extra["max_running_requests"], "rollout.max_running_requests", 1)
+    if "max_total_tokens" in rollout_extra and rollout_extra["max_total_tokens"] is not None:
+        sargs["max_total_tokens"] = integer(rollout_extra["max_total_tokens"], "rollout.max_total_tokens", 1)
+    if "chunked_prefill_size" in rollout_extra:
+        sargs["chunked_prefill_size"] = integer(rollout_extra["chunked_prefill_size"], "rollout.chunked_prefill_size", 1)
+    if "attention_backend" in rollout_extra and rollout_extra["attention_backend"] is not None:
+        sargs["attention_backend"] = str(rollout_extra["attention_backend"])
+    if "sampling_backend" in rollout_extra and rollout_extra["sampling_backend"] is not None:
+        sargs["sampling_backend"] = str(rollout_extra["sampling_backend"])
+    if "cuda_graph_bs" in rollout_extra and rollout_extra["cuda_graph_bs"] is not None:
+        cg = rollout_extra["cuda_graph_bs"]
+        if not isinstance(cg, list) or not cg or any(type(x) is not int or x < 1 for x in cg):
+            raise ValueError("rollout.cuda_graph_bs must be a nonempty list of positive integers")
+        sargs["cuda_graph_bs"] = list(cg)
+    if "enable_piecewise_cuda_graph" in rollout_extra:
+        val = rollout_extra["enable_piecewise_cuda_graph"]
+        if type(val) is not bool:
+            raise ValueError("rollout.enable_piecewise_cuda_graph must be boolean")
+        sargs["enable_piecewise_cuda_graph"] = val
+    if "piecewise_cuda_graph_tokens" in rollout_extra and rollout_extra["piecewise_cuda_graph_tokens"] is not None:
+        pt = rollout_extra["piecewise_cuda_graph_tokens"]
+        if not isinstance(pt, list) or not pt or any(type(x) is not int or x < 1 for x in pt):
+            raise ValueError("rollout.piecewise_cuda_graph_tokens must be a nonempty list of positive integers")
+        sargs["piecewise_cuda_graph_tokens"] = list(pt)
+    rollout["temperature"] = _finite_nonneg(rollout_extra.get("temperature", 1.0), "rollout.temperature")
+    rollout["top_p"] = float(rollout_extra.get("top_p", 1.0))
+    rollout["top_k"] = int(rollout_extra.get("top_k", -1))
+    enable_thinking = rollout_extra.get("enable_thinking", True)
+    if type(enable_thinking) is not bool:
+        raise ValueError("rollout.enable_thinking must be boolean")
+    rollout["enable_thinking"] = enable_thinking
+
+    # Extract K4-0 actor keys before delegating to untouched plan_actor.
+    raw_actor = dict(group.get("actor", {}) or {})
+    actor_k4_keys = (
+        "weight_decay",
+        "betas",
+        "clip_grad",
+        "lr_scheduler_type",
+        "warmup_steps",
+        "logprob_chunk_size",
+        "keep_zero_advantage_steps",
+        "disable_control_probe",
+        "omp_num_threads",
+    )
+    actor_extra = {k: raw_actor.pop(k) for k in actor_k4_keys if k in raw_actor}
+    actor = plan_actor(raw_actor, placement)
+    actor["weight_decay"] = _finite_nonneg(actor_extra.get("weight_decay", 0.01), "actor.weight_decay")
+    betas = actor_extra.get("betas", [0.9, 0.999])
+    if not isinstance(betas, list) or len(betas) != 2 or any(type(b) not in (int, float) or not 0 <= b < 1 for b in betas):
+        raise ValueError(f"actor.betas must be a 2-element list in [0, 1), got {betas!r}")
+    actor["betas"] = [float(betas[0]), float(betas[1])]
+    actor["clip_grad"] = _finite_nonneg(actor_extra.get("clip_grad", 1.0), "actor.clip_grad")
+    actor["lr_scheduler_type"] = require(actor_extra.get("lr_scheduler_type", "constant"), "actor.lr_scheduler_type", ("constant",))
+    actor["warmup_steps"] = integer(actor_extra.get("warmup_steps", 0), "actor.warmup_steps", 0)
+    if "logprob_chunk_size" in actor_extra and actor_extra["logprob_chunk_size"] is not None:
+        actor["logprob_chunk_size"] = integer(actor_extra["logprob_chunk_size"], "actor.logprob_chunk_size", 1)
+    else:
+        actor["logprob_chunk_size"] = None
+    keep_zero = actor_extra.get("keep_zero_advantage_steps", bool(multiturn["enabled"]))
+    if type(keep_zero) is not bool:
+        raise ValueError("actor.keep_zero_advantage_steps must be boolean")
+    actor["keep_zero_advantage_steps"] = keep_zero
+    disable_cp = actor_extra.get("disable_control_probe", bool(multiturn["enabled"]))
+    if type(disable_cp) is not bool:
+        raise ValueError("actor.disable_control_probe must be boolean")
+    actor["disable_control_probe"] = disable_cp
+    if "omp_num_threads" in actor_extra and actor_extra["omp_num_threads"] is not None:
+        actor["omp_num_threads"] = integer(actor_extra["omp_num_threads"], "actor.omp_num_threads", 1, 256)
+    else:
+        actor["omp_num_threads"] = None
     for backend in (actor, rollout):
         if not (REPO / backend["native_source"]).is_file():
             raise ValueError(f"missing KT backend source: {REPO / backend['native_source']}")
     ref = optional_role(group.get("ref", {}), "actor_rollout_ref.ref")
     critic = optional_role(cfg.get("critic", {}), "critic")
-    trainer = fields(cfg.get("trainer", {}), "trainer", ("steps", "gradient_accumulation_steps", "optimizer_schedule_steps", "save_freq", "keep_full_checkpoints"))
+    trainer = fields(cfg.get("trainer", {}), "trainer", ("steps", "gradient_accumulation_steps", "optimizer_schedule_steps", "save_freq", "keep_full_checkpoints", "export_final_hf"))
     num_steps = integer(trainer.get("steps", 1) if steps is None else steps, "trainer.steps")
     inputs = plan_inputs(cfg.get('data', {}),path.parent)
     mini_prompts = actor["ppo_mini_batch_size"] or inputs["prompts_per_step"]
@@ -279,6 +496,8 @@ def load_plan(config_path, *, steps=None, profiling=None):
         "orchestrator": "KTRL",
         "recipe": str(path),
         "algorithm": estimator,
+        "algorithm_params": algorithm_params,
+        "multiturn": multiturn,
         "reward": plan_reward(cfg.get("reward", {}), path.parent),
         "rollout_correction": {"bypass_mode": bypass, "rollout_is": rollout_is, "rollout_is_threshold": threshold},
         "runtime": runtime,
@@ -295,6 +514,7 @@ def load_plan(config_path, *, steps=None, profiling=None):
                                             'trainer.optimizer_schedule_steps',num_steps * actor['optimizer_steps_per_rollout']),
         "keep_full_checkpoints": integer(trainer.get("keep_full_checkpoints", 1), "trainer.keep_full_checkpoints"),
         "save_freq": integer(trainer.get("save_freq", 0), "trainer.save_freq", 0),
+        "export_final_hf": bool(trainer.get("export_final_hf", False)),
         "max_updates": num_steps,
         "profiling": profile_windows(preset),
         "resources": {

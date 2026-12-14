@@ -197,9 +197,59 @@ def score(out, model):
           )))
 
 
+def prepare_multiturn(out, model, data_file, count, max_prompt_tokens, *, enable_thinking=True):
+    """Freeze sequential SevenTask multi-turn prompts without shuffling."""
+    from transformers import AutoTokenizer
+    from ktrl.trainer.multiturn.continuous_token import QwenContinuousTokenBuilder
+
+    tok = AutoTokenizer.from_pretrained(model, local_files_only=True)
+    builder = QwenContinuousTokenBuilder(tok, chat_template_kwargs={"enable_thinking": bool(enable_thinking)})
+    data_path = Path(data_file)
+    if data_path.suffix == ".parquet":
+        import pyarrow.parquet as pq
+
+        raw_rows = pq.read_table(data_path, columns=["data_source", "agent_name", "prompt", "extra_info"]).to_pylist()
+    else:
+        raw_rows = [json.loads(line) for line in data_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if len(raw_rows) < count:
+        raise ValueError(f"Need {count} sequential multiturn rows, found {len(raw_rows)}")
+    selected = []
+    for index in range(count):
+        row = raw_rows[index]
+        if row.get("agent_name") != "seventask_shared":
+            raise ValueError(f"Row {index} has unexpected agent_name={row.get('agent_name')!r}")
+        extra = row["extra_info"]
+        ids = builder.build_initial_tokens(row["prompt"])
+        if not 0 < len(ids) <= max_prompt_tokens:
+            raise ValueError(f"Row {index} initial prompt tokens {len(ids)} exceeds max_prompt_tokens={max_prompt_tokens}")
+        selected.append(
+            dict(
+                prompt=ids,
+                raw_prompt=row["prompt"],
+                extra_info=extra,
+                data_source=row["data_source"],
+                dataset_row=int(extra.get("index", index)),
+                group=f"dataset-row-{int(extra.get('index', index))}",
+            )
+        )
+    write(out / "prompts.json", selected)
+    write(
+        out / "prompt-provenance.json",
+        dict(
+            parquet=str(data_path),
+            dataset_rows=len(raw_rows),
+            parquet_sha256=file_sha256(data_path),
+            eligible_selected=len(selected),
+            dataset_row_order=[row["dataset_row"] for row in selected],
+            mode="multiturn_sequential",
+            responses="must be generated live",
+        ),
+    )
+
+
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
-    p.add_argument('stage', choices=['prepare','score'])
+    p.add_argument('stage', choices=['prepare','score','prepare_multiturn'])
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--model', required=True)
     p.add_argument('--parquet', type=Path)
@@ -209,5 +259,7 @@ if __name__ == '__main__':
     args = p.parse_args()
     if args.stage == 'prepare':
         prepare(args.out,args.model,args.parquet,args.prompt_count,args.seed,args.max_prompt_tokens)
+    elif args.stage == 'prepare_multiturn':
+        prepare_multiturn(args.out,args.model,args.parquet,args.prompt_count,args.max_prompt_tokens)
     else:
         score(args.out,args.model)
