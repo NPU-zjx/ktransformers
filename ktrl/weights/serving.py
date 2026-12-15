@@ -119,6 +119,13 @@ def install():
         (root / f"parameters-{stage}-rank{dist.get_rank()}.json").write_text(json.dumps(records))
         return records
 
+    def kt_layers(runner):
+        return [(m, m.quant_method) for m in runner.model.modules()
+                if type(getattr(m, "quant_method", None)).__name__ == "KTEPWrapperMethod"]
+
+    def gpu_budget(runner):
+        return int(getattr(runner.server_args, "kt_num_gpu_experts", 0) or 0)
+
     original_load = ModelRunner.load_model
     model_inventory_state = {"expected_nonexpert_names": None}
 
@@ -143,6 +150,12 @@ def install():
 
     def wrapped_load_model(self, *args, **kwargs):
         result = original_load(self, *args, **kwargs)
+        if gpu_budget(self):
+            from .gpu_projection import frequency_layout, validate_gpu_methods
+            methods = kt_layers(self)
+            self._ktrl_layout = frequency_layout(self.server_args, methods, gpu_budget(self))
+            validate_gpu_methods(methods, dist.get_rank(), dist.get_world_size(), gpu_budget(self),
+                                 layout=self._ktrl_layout)
         register_tp_worker_pid()
         model_inventory_state["expected_nonexpert_names"] = _discover_model_nonexpert_names(self)
         if os.environ.get("KTRL_FORWARD_TRACE"):
@@ -279,6 +292,7 @@ def install():
             publication_group = dist.new_group(backend="gloo", timeout=publication_timeout)
         flush_replay_counts()
 
+        gpu_count = gpu_budget(self)
         if load_format == "ktrl_cpu_idle":
             if os.environ.get("KTRL_EXCLUSIVE_CPU_PACKED") != "1":
                 return False, "Exclusive CPU packed residency is disabled"
@@ -308,7 +322,9 @@ def install():
             version["cpu_retired"] = True
             dist.monitored_barrier(group=publication_group, timeout=publication_timeout)
             for method in methods:
-                if method.wrapper is not None:
+                # Even an all-GPU mask uses KT's empty CPU dispatcher in forward.
+                # It owns no routed weights; keep it alive across graph recapture.
+                if method.wrapper is not None and (not gpu_count or method.num_gpu_experts < method.wrapper.num_experts):
                     method.wrapper.moe = None
             dist.monitored_barrier(group=publication_group, timeout=publication_timeout)
             _atomic_write_json(
@@ -390,12 +406,12 @@ def install():
         raw_index = None
         streaming = False
         shm_desc = None
-        methods = [
-            (module, module.quant_method)
-            for module in self.model.modules()
-            if type(getattr(module, "quant_method", None)).__name__ == "KTEPWrapperMethod"
-        ]
+        methods = kt_layers(self)
         native_layers = {str(method.kt_config.layer_idx) for _, method in methods}
+        cpu_layers = {str(m.kt_config.layer_idx) for _, m in methods
+                      if not gpu_count or m.num_gpu_experts < m.gpu_experts_mask.numel()}
+        gpu_layers = sum(m.num_gpu_experts > 0 for _, m in methods) if gpu_count else 0
+        layout = self._ktrl_layout if gpu_count else None
 
         try:
             raw_index = json.loads((path / "kt_full_experts.index.json").read_text(encoding="utf-8"))
@@ -432,6 +448,14 @@ def install():
                                     f"Projection shape mismatch for layer {lkey}.{proj_name}: "
                                     f"{shapes[proj_name]} vs {exp_shape}"
                                 )
+
+            if gpu_count:
+                from .gpu_projection import frequency_layout, validate_gpu_methods
+                if layout != frequency_layout(self.server_args, methods, gpu_count):
+                    raise ValueError("Frequency statistics changed since cold load")
+                validate_gpu_methods(methods, rank, world_size, gpu_count, raw_index, layout)
+            elif any(module.w13_weight.shape[0] for module, _ in methods):
+                raise ValueError("Unexpected GPU expert weights in CPU-only rollout")
 
             if ne_transport == "shm":
                 shm_desc = json.loads((path / "kt_nonexpert_shm.index.json").read_text(encoding="utf-8"))
@@ -477,7 +501,8 @@ def install():
             torch.cuda.synchronize()
             NativeMoEWrapper.force_release_loader()
             for module, method in methods:
-                assert int(module.w13_weight.shape[0]) == 0
+                if str(method.kt_config.layer_idx) not in cpu_layers:
+                    continue
                 if method.wrapper is not None:
                     method.wrapper.cpu_infer.sync()
                     method.wrapper.weight_path = str(path)
@@ -584,15 +609,24 @@ def install():
                 from .projection_stream import ProjectionReceiver
                 stream_state["receiver"] = ProjectionReceiver(raw_index)
             with publication_span("expert_load_total", version=step):
-                for module, method in methods:
-                    method.process_weights_after_loading(module)
+                verified = expert_bytes = 0
+                if gpu_count:
+                    from .gpu_projection import publish_gpu_projections
+                    verified, expert_bytes = publish_gpu_projections(
+                        methods, raw_index, stream_state["receiver"], publication_group,
+                        load_gpu=self.model.load_weights, load_cpu=original_expert_load,
+                        output=root, stream_state=stream_state, layout=layout,
+                    )
+                else:
+                    for module, method in methods:
+                        method.process_weights_after_loading(module)
             if stream_state["receiver"] is not None:
                 stream_state["receiver"].finish()
                 stream_state["receiver"] = None
             expert_load_seconds = time.monotonic() - expert_load_start
 
-            if rank == 0 and stream_state["loaded_layers"] != native_layers:
-                missing_ex = sorted(native_layers - stream_state["loaded_layers"])
+            if rank == 0 and stream_state["loaded_layers"] != cpu_layers:
+                missing_ex = sorted(cpu_layers - stream_state["loaded_layers"])
                 raise RuntimeError(f"Incomplete CPU expert layer load on rank 0: missing={missing_ex}")
 
             if pub_mode == "audit":
@@ -621,7 +655,12 @@ def install():
                 "nonce": pub_nonce,
                 "nonexpert_tensor_count": len(loaded),
                 "nonexpert_bytes": nonexpert_bytes_loaded,
-                "expert_layers": len(methods) if rank == 0 else 0,
+                "frequency_layout": layout,
+                "expert_layers": len(methods) if gpu_count or rank == 0 else 0,
+                "cpu_expert_layers": len(stream_state["loaded_layers"]),
+                "gpu_experts_per_layer": gpu_count,
+                "gpu_projections_verified": verified,
+                "gpu_expert_bytes": expert_bytes,
                 "expert_gpu_staging_bytes": 0,
             }
             load_acks = [None] * world_size
@@ -635,6 +674,12 @@ def install():
                     or ack.get("nonce") != pub_nonce
                     or ack.get("nonexpert_tensor_count") != len(loaded)
                     or ack.get("nonexpert_bytes") != nonexpert_bytes_loaded
+                    or ack.get("gpu_experts_per_layer") != gpu_count
+                    or ack.get("frequency_layout") != layout
+                    or ack.get("cpu_expert_layers") != (len(cpu_layers) if peer_rank == 0 else 0)
+                    or ack.get("gpu_expert_bytes") != expert_bytes
+                    or ack.get("gpu_projections_verified") != 3 * gpu_layers
+                    or (gpu_count and ack.get("expert_layers") != len(methods))
                     or ack.get("expert_gpu_staging_bytes") != 0
                 ):
                     raise RuntimeError(f"Cross-rank load_ack mismatch on peer rank {peer_rank}: {ack}")
@@ -683,7 +728,12 @@ def install():
             proof = {
                 "rank": rank,
                 "version": str(path),
-                "cpu_expert_layers": len(methods) if rank == 0 else 0,
+                "cpu_expert_layers": len(stream_state["loaded_layers"]),
+                "gpu_expert_layers": gpu_layers,
+                "frequency_layout": layout,
+                "gpu_experts_per_layer": gpu_count,
+                "gpu_projections_verified": verified,
+                "gpu_expert_bytes": expert_bytes,
                 "router_name": router_name,
                 "router_flat_index": router_sample,
                 "router_value": router_value,

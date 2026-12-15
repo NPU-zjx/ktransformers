@@ -7,7 +7,7 @@ def plan_rollout(config, model, recipe_dir, placement):
     label = "actor_rollout_ref.rollout"
     fields(config, label, (
         "name", "tp_size", "kt_method", "kt_weight_path", "kt_num_gpu_experts",
-        "kt_expert_placement_strategy", "kt_cpuinfer", "kt_threadpool_count", "mem_fraction_static", "enable_prefix_cache", "disable_overlap_schedule",
+        "kt_expert_placement_strategy", "init_expert_location", "kt_cpuinfer", "kt_threadpool_count", "mem_fraction_static", "enable_prefix_cache", "disable_overlap_schedule",
     ))
     require(config.get("name", "sglang"), f"{label}.name", ("sglang",))
     weights = path_from(config.get("kt_weight_path", model["path"]), f"{label}.kt_weight_path", recipe_dir)
@@ -36,6 +36,15 @@ def plan_rollout(config, model, recipe_dir, placement):
         "disable_cuda_graph": False,
         "mem_fraction_static": mem_fraction,
     }
+    if placement["policy"] == "frequency":
+        from ktrl.configs.placement import activation_counts
+        path = path_from(config.get("init_expert_location"), f"{label}.init_expert_location", recipe_dir)
+        _, checksum = activation_counts(path, model["text_layers"], placement["routed_experts_per_moe_layer"],
+                                        placement["gpu"]["count"])
+        placement = dict(placement, activation_sha256=checksum)
+        args["init_expert_location"] = str(path)
+    elif "init_expert_location" in config:
+        raise ValueError("init_expert_location is only valid with frequency")
     return {
         "backend": "KT-SGLang",
         "native_entrypoint": "sglang.launch_server",

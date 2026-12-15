@@ -899,7 +899,7 @@ def _hash_amx_or_stream_bytes(native, stream_digests: dict) -> dict:
 def _verify_streamed_layer(native, wrapper, probes, selected, metadata, output, index):
     import torch.nn.functional as F
 
-    topk = wrapper.num_experts_per_tok
+    topk = selected.numel()
     layer = str(wrapper.layer_idx)
     ids = selected.reshape(1, -1).contiguous()
     routes = torch.full((1, topk), 1 / topk, dtype=torch.float32)

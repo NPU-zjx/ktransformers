@@ -19,7 +19,44 @@ Qwen3-30B-A3B 的同步在线 GRPO 已在四卡 RTX 4090 D 上完成 6 个在线
 3. 控制器等 rollout 排空并释放其显存，再把当轮批次交给 [FSDP2 Actor](workers/engine/fsdp/actor_update.py)。Actor 默认在整批更新前一次性计算并固定所有回答的 old logp，然后按 ppo_mini_batch_size 和 ppo_epochs 循环；每个 minibatch 按 GAS 完成反向、CPU/GPU 联合梯度裁剪和一次 AdamW 更新。所有 epoch 共享同一份只读 old logp。常驻模式在同一次 Trainer 调用中保留模型、优化器和调度器。
 4. Actor 完成本轮所有 minibatch/epoch 后导出一次模型权重。控制器恢复 rollout，通过[权重发布](weights/serving.py)将 CPU 专家直接加载到 CPU，并由原生 TP 加载器更新 GPU 参数。发布核对权重清单和每个 TP rank 的版本，重捕获 CUDA Graph。下一批用已发布的策略生成。整个批次优势均为零时记录并跳过优化器更新，策略版本保持不变。
 
-训练和推理共用逐层专家放置。路由专家留在 CPU。常驻模式每轮导出模型供推理发布，导出大小取决于模型；35B 历史约70.86 GiB。多轮运行在确认新版发布后仅移除本次运行被替代的权重分片，保留发布清单、日志和压缩的原始生成证据。trainer.save_freq（0 表示关闭）指定每隔多少个已更新的 RL 轮次保存完整状态；其余轮次只导出模型。--resume-from 指向已成功发布、带 ktrl-resume.json 的完整 checkpoint，恢复时使用新的输出目录。模型、数据、优化器/PPO 配置必须匹配，trainer.steps 表示整个数据计划的批数。trainer.keep_full_checkpoints 默认保留本次运行最新 1 个完整 checkpoint，只在较新完整状态成功发布后删除过期二进制；JSON、日志保留。旧运行及恢复来源目录不自动删除。保存时需预留新旧完整状态同时存在的磁盘空间。完整 checkpoint 恢复已在真实 GPU 上执行：从 checkpoint-20 恢复后继续完成第 11–19 个有更新的 RL 轮次；详见下方证据快照。
+默认沿用训练与推理的共享策略，路由专家都在 CPU。Qwen3 MoE BF16 另支持训练专家在 CPU、推理专家按层分配到 GPU 和 CPU 的静态配置。以下片段用于已有的流式发布配方，删除顶层的 `expert_placement.gpu_experts_per_layer`，保留其余训练参数。
+
+```yaml
+actor_rollout_ref:
+  actor:
+    kt_num_gpu_experts: 0
+    kt_threadpool_count: 1
+    exclusive_cpu_packed_weights: true
+    retire_cpu_gradients_during_rollout: true
+    stream_cpu_expert_publication: true
+  rollout:
+    kt_num_gpu_experts: 64  # Qwen3-30B-A3B 每层可选整数 0 到 128
+    kt_expert_placement_strategy: uniform
+trainer:
+  save_freq: 0
+```
+
+使用 `--resident-actor`。非零预算要求未重排的 BF16 权重、静态放置及流式发布，不支持训练断点恢复或在更新中保存完整训练检查点。本次适配沿用 KTRL 基线 ad7d0a8 的 kt-kernel。使用 `uniform` 时，每层前 N 个专家放在 GPU，其余留在 CPU。例如 N=64 时 GPU 接收 ID 0–63，CPU 接收 64–127。Actor 的 CPU 专家布局保持不变。
+
+需要按频率放置时，将上例中的 rollout 配置替换为以下片段。只在 rollout 中指定预算，移除顶层共享数量。
+
+```yaml
+actor_rollout_ref:
+  rollout:
+    kt_num_gpu_experts: 64  # 全模型平均每层的预算
+    kt_expert_placement_strategy: frequency
+    init_expert_location: ./calibration.pt
+```
+
+`frequency` 只用于部分 GPU 预算。Qwen3-30B-A3B 的配置范围为 1 到 127，端点 0 和 128 使用 `uniform`。准备独立校准样本，用同一模型的 KT-SGLang 记录器生成可信的 `.pt` 字典，`logical_count` 为非负 int32 或 int64 张量，形状为 `[采样数, 48, 128]`。文件相对于 YAML 解析，最大 256 MiB。可先沿第 0 维求和并保留该维度。各层都需要有效统计，非零的层和专家组合数不能小于 GPU 总预算。
+
+KT 原生函数在全部层中选出 48 × 64 个专家，每层的数量和 ID 可以不同。KTRL 在冷启动与每次发布时校验映射，按逻辑 ID 调用原生加载器。在 `service/published-v*-rank*.json` 的 `frequency_layout.gpu_ids` 中查看各层编号，`gpu_experts_per_layer` 表示平均预算。统计文件必须保持不变。该模式不启用在线动态换入换出。
+
+发布时仅 rank 0 持有 Actor 的连接。各 TP rank 把共享槽内的专家张量按标准检查点名称交给 SGLang 的 `model.load_weights`。SGLang 负责 GPU 映射、TP 切分和写入。KTRL 逐位回读分片。混合布局下，rank 0 还会暂存本层 gate 和 up，借用最后一个 down 槽位，交由 KT 的 `NativeMoEWrapper.load_weights` 同步加载，再抽验 CPU 专家前向结果。Qwen3-30B-A3B 的 gate 和 up 暂存区在一次发布内跨层复用，同步加载和抽验完成后才覆盖，发布结束后释放引用。两份暂存共 768 MiB，另有原生加载器和验证过程的内存开销。所有 rank 消费完成才归还槽位，全部验证通过才发布新版本。
+
+默认 CPU 路径的保存和恢复行为如下。
+
+常驻模式每轮导出模型供推理发布，导出大小取决于模型；35B 历史约70.86 GiB。多轮运行在确认新版发布后仅移除本次运行被替代的权重分片，保留发布清单、日志和压缩的原始生成证据。trainer.save_freq（0 表示关闭）指定每隔多少个已更新的 RL 轮次保存完整状态；其余轮次只导出模型。--resume-from 指向已成功发布、带 ktrl-resume.json 的完整 checkpoint，恢复时使用新的输出目录。模型、数据、优化器/PPO 配置必须匹配，trainer.steps 表示整个数据计划的批数。trainer.keep_full_checkpoints 默认保留本次运行最新 1 个完整 checkpoint，只在较新完整状态成功发布后删除过期二进制；JSON、日志保留。旧运行及恢复来源目录不自动删除。保存时需预留新旧完整状态同时存在的磁盘空间。完整 checkpoint 恢复已在真实 GPU 上执行：从 checkpoint-20 恢复后继续完成第 11–19 个有更新的 RL 轮次；详见下方证据快照。
 
 ## 入口与环境
 

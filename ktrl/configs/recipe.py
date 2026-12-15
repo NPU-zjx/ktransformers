@@ -12,7 +12,7 @@ import yaml
 from ktrl.workers.rollout.sglang.config import plan_rollout
 
 from .fields import fields, integer, path_from, require
-from .placement import shared_placement
+from .placement import role_placements
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -234,8 +234,8 @@ def load_rollout_config(config_path):
     """Select the inference role without requiring an actor or training dataset."""
     path, cfg, group = _read_recipe(config_path)
     model = read_model(group.get("model"), path.parent)
-    placement = shared_placement(cfg, group, model)
-    return plan_rollout(group.get("rollout", {}), model, path.parent, placement)
+    placement, rollout_placement = role_placements(cfg, group, model)
+    return plan_rollout(group.get("rollout", {}), model, path.parent, rollout_placement)
 
 
 def _plan_multiturn(raw, recipe_dir):
@@ -364,7 +364,7 @@ def load_plan(config_path, *, steps=None, profiling=None):
 
     multiturn = _plan_multiturn(cfg.get("multiturn", {}), path.parent)
     model = read_model(group.get("model"), path.parent)
-    placement = shared_placement(cfg, group, model)
+    placement, rollout_placement = role_placements(cfg, group, model)
 
     # Extract K4-0 rollout keys before delegating to untouched plan_rollout.
     raw_rollout = dict(group.get("rollout", {}) or {})
@@ -384,7 +384,7 @@ def load_plan(config_path, *, steps=None, profiling=None):
         "disable_radix_cache",
     )
     rollout_extra = {k: raw_rollout.pop(k) for k in rollout_k4_keys if k in raw_rollout}
-    rollout = plan_rollout(raw_rollout, model, path.parent, placement)
+    rollout = plan_rollout(raw_rollout, model, path.parent, rollout_placement)
     sargs = rollout["server_args"]
     if "disable_radix_cache" in rollout_extra:
         val = rollout_extra["disable_radix_cache"]
@@ -441,6 +441,8 @@ def load_plan(config_path, *, steps=None, profiling=None):
     )
     actor_extra = {k: raw_actor.pop(k) for k in actor_k4_keys if k in raw_actor}
     actor = plan_actor(raw_actor, placement)
+    if rollout_placement != placement and not actor["stream_cpu_expert_publication"]:
+        raise ValueError("GPU expert rollout requires stream_cpu_expert_publication=true")
     actor["weight_decay"] = _finite_nonneg(actor_extra.get("weight_decay", 0.01), "actor.weight_decay")
     betas = actor_extra.get("betas", [0.9, 0.999])
     if not isinstance(betas, list) or len(betas) != 2 or any(type(b) not in (int, float) or not 0 <= b < 1 for b in betas):
@@ -502,7 +504,8 @@ def load_plan(config_path, *, steps=None, profiling=None):
         "rollout_correction": {"bypass_mode": bypass, "rollout_is": rollout_is, "rollout_is_threshold": threshold},
         "runtime": runtime,
         "model": model,
-        "expert_placement": placement,
+        "expert_placement": (placement if placement == rollout_placement else
+                             {"actor": placement, "rollout": rollout_placement}),
         "active_roles": ["rollout", "actor"],
         "rollout": rollout,
         "actor": actor,

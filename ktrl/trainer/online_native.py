@@ -480,6 +480,40 @@ def retire_model_export(root, checkpoint, step, optimizer_step=None):
               removed_files=[shard.name for shard in shards]))
 
 
+def verify_frequency_publication(root, step, layers, plan):
+    """Cross-check all rank proofs and CPU samples against the frozen rollout plan."""
+    import torch
+    placement = plan["rollout"]["expert_placement"]
+    total = placement["routed_experts_per_moe_layer"]
+    budget = placement["gpu"]["count"]
+    layout = None
+    for rank in range(plan["rollout"]["server_args"]["tp_size"]):
+        proof = json.loads((root / f"published-v{step}-rank{rank}.json").read_text())
+        if rank == 0:
+            layout = proof["frequency_layout"]
+            ids = layout["gpu_ids"]
+            if (layout["activation_sha256"] != placement["activation_sha256"] or set(ids) != set(layers)
+                    or sum(map(len, ids.values())) != budget * len(layers)
+                    or any(row != sorted(set(row)) or not set(row) <= set(range(total)) for row in ids.values())):
+                raise RuntimeError("Invalid frequency placement proof")
+            gpu_layers = sum(bool(row) for row in ids.values())
+            cpu_layers = sum(len(row) < total for row in ids.values())
+        if (proof["frequency_layout"] != layout or proof["gpu_experts_per_layer"] != budget
+                or proof["gpu_expert_layers"] != gpu_layers or proof["gpu_projections_verified"] != 3 * gpu_layers
+                or proof["cpu_expert_layers"] != (cpu_layers if rank == 0 else 0)):
+            raise RuntimeError(f"Incomplete frequency publication on rank {rank}")
+    for layer, gpu in ids.items():
+        cpu = sorted(set(range(total)) - set(gpu))
+        if not cpu:
+            continue
+        check = json.loads((root / f"cpu-verified-v{step}-layer{layer}.json").read_text())
+        size = min(len(cpu), plan["model"]["experts_per_token"])
+        sample = torch.linspace(0, len(cpu) - 1, size, dtype=torch.float64).long().tolist()
+        if (check["selected_experts"] != [cpu[i] for i in sample]
+                or not check["packed_native_forward_relative_l2"] <= .06):
+            raise RuntimeError(f"CPU expert verification failed on layer {layer}")
+
+
 def archive_rollout(current):
     """Keep lossless raw rollout evidence in a bounded-size per-batch archive."""
     rollout = current / "rollout"
@@ -508,6 +542,9 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
         require_formal_observer_level()
     from .resume import load_resume, contract, retire_old_full_checkpoints
     resume = load_resume(resume_from, plan) if resume_from else None
+    gpu_experts = plan["rollout"]["server_args"]["kt_num_gpu_experts"]
+    if gpu_experts and (not resident_actor or resume or (plan["save_freq"] and plan["save_freq"] <= steps)):
+        raise ValueError("GPU expert rollout requires resident, streamed updates without full checkpoints or resume")
     runtime = plan["runtime"]
     devices = runtime["cuda_visible_devices"]
     actor_world = plan["actor"]["world_size"]
@@ -712,7 +749,26 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                                     assert published['version']==str(checkpoint) and published['actor_step']==actor_end
                                     assert published['manifest_sha256']==manifest_sha
                                 layers = json.loads((checkpoint/'kt_full_experts.index.json').read_text())["layers"]
-                                if pub_mode == "audit":
+                                if plan["rollout"]["expert_placement"]["policy"] == "frequency":
+                                    verify_frequency_publication(out / "service", actor_end, layers, plan)
+                                elif gpu_experts:
+                                    cpu_count = plan["rollout"]["expert_placement"]["cpu"]["count"]
+                                    for rank in range(rollout_tp):
+                                        proof = json.loads((out/f'service/published-v{actor_end}-rank{rank}.json').read_text())
+                                        if (proof["gpu_expert_layers"] != len(layers)
+                                                or proof["gpu_experts_per_layer"] != gpu_experts
+                                                or proof["gpu_projections_verified"] != 3 * len(layers)
+                                                or proof["cpu_expert_layers"] != (len(layers) if cpu_count and rank == 0 else 0)):
+                                            raise RuntimeError(f"Incomplete expert publication on rank {rank}")
+                                    if cpu_count:
+                                        for layer in layers:
+                                            check = json.loads((out/f'service/cpu-verified-v{actor_end}-layer{layer}.json').read_text())
+                                            if (not check["selected_experts"]
+                                                    or min(check["selected_experts"]) != gpu_experts
+                                                    or max(check["selected_experts"]) != gpu_experts + cpu_count - 1
+                                                    or not check["packed_native_forward_relative_l2"] <= .06):
+                                                raise RuntimeError(f"CPU expert verification failed on layer {layer}")
+                                elif pub_mode == "audit":
                                     for layer in layers:
                                         verified=json.loads((out/f'service/cpu-verified-v{actor_end}-layer{layer}.json').read_text())
                                         assert verified['packed_native_forward_relative_l2']<=.06
