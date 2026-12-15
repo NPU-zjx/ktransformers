@@ -26,14 +26,14 @@ from .config import normalize_full_weight_storage, validate_packed_full_weight_s
 from .shm_hub import get_shm_hub, shm_hub_enabled
 from .backend import is_fp8_sft_method, is_int8_sft_method, is_rawint4_sft_method, is_mxfp4_sft_method
 
-_FULL_WEIGHT_PROJS = (("gate_proj", "gate"), ("up_proj", "up"), ("down_proj", "down"))
+from .residency import FullWeightResidency, _FULL_WEIGHT_PROJS
 
 
 class _OwnedPoolBytes(np.ndarray):
     """Writable byte view carrying a strong reference to the owning C++ MOE instance."""
 
 
-def _wrap_pool_as_bf16_param(moe_obj: Any, ptr: int, nbytes: int) -> torch.nn.Parameter:
+def _packed_pool_view(moe_obj: Any, ptr: int, nbytes: int) -> torch.Tensor:
     if ptr == 0 or nbytes <= 0 or nbytes % 2 != 0 or ptr % 64 != 0:
         raise RuntimeError(f"Invalid packed forward weight pool: ptr={hex(ptr)}, nbytes={nbytes}")
     raw_arr = (ctypes.c_uint8 * nbytes).from_address(ptr)
@@ -42,7 +42,11 @@ def _wrap_pool_as_bf16_param(moe_obj: Any, ptr: int, nbytes: int) -> torch.nn.Pa
     tensor = torch.frombuffer(owned, dtype=torch.uint8, count=nbytes).view(torch.bfloat16)
     if int(tensor.data_ptr()) != ptr or int(tensor.numel()) * 2 != nbytes:
         raise RuntimeError("Packed weight pool zero-copy wrap produced mismatched pointer or length")
-    param = torch.nn.Parameter(tensor, requires_grad=True)
+    return tensor
+
+
+def _wrap_pool_as_bf16_param(moe_obj: Any, ptr: int, nbytes: int) -> torch.nn.Parameter:
+    param = torch.nn.Parameter(_packed_pool_view(moe_obj, ptr, nbytes), requires_grad=True)
     param._kt_moe_owner = moe_obj
     return param
 
@@ -226,7 +230,7 @@ class _SFTForwardBufferView:
         self.output_cpu = output_cpu
 
 
-class BaseSFTMoEWrapper(_MoEBase, ABC):
+class BaseSFTMoEWrapper(FullWeightResidency, _MoEBase, ABC):
     """
     Base class for SFT MoE CPU operations with concrete buffer management.
 
@@ -327,6 +331,9 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         self._checkpoint_output_qlen: int = 0
         self._backward_repack_pending: bool = False
         self._inference_inflight: list[tuple[torch.cuda.Event, _SFTForwardBufferView]] = []
+        self._bf16_compute_retired: bool = False
+        self._bf16_compute_retired_meta: Optional[dict] = None
+        self._bf16_compute_allocation_generation: int = 0
 
         self.moe = None
 
@@ -430,6 +437,10 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
     def _prepare_authoritative_optimizer_grad_write(self, optimizer_grad_scale: float) -> bool:
         if self._authoritative_grad_submission_pending:
             raise RuntimeError("An authoritative optimizer-gradient backward submission is already pending")
+        if getattr(self, "_bf16_compute_retired", False):
+            raise RuntimeError("Restore BF16 compute copy before backward")
+        if getattr(self, "_full_grad_suspended", False):
+            raise RuntimeError("Resume full gradient buffers before backward")
         scale = float(optimizer_grad_scale)
         if not math.isfinite(scale) or scale <= 0.0:
             raise ValueError(f"optimizer_grad_scale must be finite and positive, got {optimizer_grad_scale}")
@@ -640,6 +651,11 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
             self.register_authoritative_optimizer_grad("base.gate_proj", self.gate_proj_buf, self.grad_gate_proj_buf)
             self.register_authoritative_optimizer_grad("base.up_proj", self.up_proj_buf, self.grad_up_proj_buf)
             self.register_authoritative_optimizer_grad("base.down_proj", self.down_proj_buf, self.grad_down_proj_buf)
+        if not shm_hub_enabled():
+            # Clear any loading-time aliases so *_proj_buf remain sole Python storage owners.
+            for alias_name in ("gate_proj", "up_proj", "down_proj"):
+                if hasattr(self, alias_name):
+                    setattr(self, alias_name, None)
         from .checkpoint import register_full_weight_backend_for_layout_check
 
         register_full_weight_backend_for_layout_check(self)
@@ -709,6 +725,10 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
     def _validate_forward_inputs(self, hidden_states: torch.Tensor, expert_ids: torch.Tensor, weights: torch.Tensor):
         if not self._weights_loaded:
             raise RuntimeError("Weights not loaded. Call load_weights() or load_weights_from_tensors() first.")
+        if getattr(self, "_bf16_compute_retired", False):
+            raise RuntimeError("Restore BF16 compute copy before forward")
+        if getattr(self, "_packed_suspended", False):
+            raise RuntimeError("Resume packed weights before forward")
         # Hybrid mode still requires LoRA buffers even though base gradients are
         # enabled.  Only pure Full (lora_rank == 0) may legitimately skip them.
         if self.lora_rank > 0 and not self._lora_initialized and not self._is_skip_lora:

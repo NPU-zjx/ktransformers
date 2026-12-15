@@ -256,6 +256,10 @@ def _expected_backend_param_spec(
         base_proj = rel_name
         tp_part = 0
     if bool(getattr(backend, "is_packed_full_weight", False)):
+        if getattr(backend, "_bf16_compute_retired", False) or getattr(backend, "_packed_suspended", False):
+            raise RuntimeError(
+                f"Layer {getattr(backend, 'layer_idx', '?')}: packed full-weight pool is retired; restore before optimizer step or layout validation"
+            )
         moe = getattr(backend, "moe", None)
         if moe is None:
             raise RuntimeError(

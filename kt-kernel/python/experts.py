@@ -161,6 +161,8 @@ class KTMoEWrapper:
         # MiniMax M3 swigluoai sigmoid alpha. 0.0 = standard silu (default).
         # Non-zero triggers gate * sigmoid(gate * alpha) * (up + 1) in act_fn.
         swiglu_alpha: float = 0.0,
+        # Packed BufferB allocator policy for SFT ("legacy" | "mmap_slab")
+        packed_weight_allocator: str = "legacy",
     ):
         """
         Factory method to create the appropriate backend implementation.
@@ -262,6 +264,7 @@ class KTMoEWrapper:
                 group_size=group_size,
                 zero_point=zero_point,
                 full_weight_grad=full_weight_grad,
+                packed_weight_allocator=packed_weight_allocator,
                 swiglu_limit=swiglu_limit,
             )
 
@@ -430,6 +433,7 @@ def _create_sft_wrapper(
     zero_point: bool,
     full_weight_grad: bool = False,
     swiglu_limit: float = 0.0,
+    packed_weight_allocator: str = "legacy",
 ):
     """
     Create an SFT wrapper based on the method.
@@ -462,5 +466,6 @@ def _create_sft_wrapper(
         group_size=group_size,
         zero_point=zero_point,
         full_weight_grad=full_weight_grad,
+        packed_weight_allocator=packed_weight_allocator,
         swiglu_limit=swiglu_limit,
     )

@@ -245,6 +245,22 @@ class TP_MOE_Common : public MoE_Interface {
 #endif
   }
 
+  std::vector<PackedWeightAllocatorStats> packed_weight_allocator_stats() const {
+    std::vector<PackedWeightAllocatorStats> result;
+    result.reserve(tp_count);
+    for (int i = 0; i < tp_count; ++i) {
+      if constexpr (requires(const T& part) { part.packed_weight_allocator_stats(); }) {
+        result.push_back(tps[i]->packed_weight_allocator_stats());
+      } else {
+        PackedWeightAllocatorStats fallback;
+        fallback.tp_part_idx = i;
+        fallback.allocator_mode = config.packed_weight_allocator_mode;
+        result.push_back(fallback);
+      }
+    }
+    return result;
+  }
+
   virtual void load_weights() = 0;
 
   virtual void merge_results(int qlen, void* output) = 0;

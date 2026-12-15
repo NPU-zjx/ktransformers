@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 from ..utils.loader import BF16SafeTensorLoader, MXFP4SafeTensorLoader, SafeTensorLoader
 from .config import validate_packed_full_weight_storage
+from .residency import AMXPoolResidency
 
 try:
     from kt_kernel_ext.moe import (
@@ -88,7 +89,7 @@ _SFT_METHOD_TO_CLASS = {
 }
 
 
-class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
+class AMXSFTMoEWrapper(AMXPoolResidency, BaseSFTMoEWrapper):
     """
     AMX-based SFT MoE wrapper.
 
@@ -119,6 +120,7 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
         full_weight_grad: bool = False,
         swiglu_limit: float = 0.0,
         full_weight_storage: str = "legacy",
+        packed_weight_allocator: str = "legacy",
     ):
         if not _HAS_AMX_SFT_SUPPORT and not (is_mxfp4_sft_method(method) or is_rawint4_sft_method(method)):
             raise RuntimeError(
@@ -161,6 +163,18 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
         self.group_size = group_size
         self.zero_point = zero_point
         self.swiglu_limit = float(swiglu_limit)
+        if not isinstance(packed_weight_allocator, str) or packed_weight_allocator not in {"legacy", "mmap_slab"}:
+            raise ValueError(
+                f"packed_weight_allocator must be 'legacy' or 'mmap_slab', got {packed_weight_allocator!r}"
+            )
+        if packed_weight_allocator == "mmap_slab":
+            if method != "AMXBF16_SFT" or not self._full_weight_grad or self.lora_rank != 0 or self.num_gpu_experts != 0:
+                raise ValueError(
+                    "packed_weight_allocator='mmap_slab' requires pure CPU AMXBF16_SFT full training "
+                    "(full_weight_grad=True, lora_rank=0, num_gpu_experts=0)"
+                )
+        self.packed_weight_allocator = packed_weight_allocator
+        self._last_packed_allocator_stats: Optional[dict] = None
 
         if not (is_mxfp4_sft_method(method) or is_rawint4_sft_method(method)) and self.swiglu_limit != 0.0:
             raise ValueError(f"swiglu_limit is only supported by MXFP4_SFT/RAWINT4_SFT, got {method!r}")
@@ -284,6 +298,8 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
     # ========== Template method: C++ task construction ==========
 
     def _make_forward_task(self, buffer: KExpertsSFTBuffer, save_for_backward: bool):
+        if getattr(self, "_packed_suspended", False):
+            raise RuntimeError("Resume packed weights before forward")
         return self.moe.forward_sft_task(
             buffer.bsz_tensor.data_ptr(),
             self.num_experts_per_tok,
@@ -430,6 +446,7 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
         config.authoritative_optimizer_grads = self._uses_authoritative_optimizer_grads
         config.physical_to_logical_map = self._physical_to_logical_map_cpu.data_ptr()
         config.swiglu_limit = self.swiglu_limit
+        self._apply_packed_weight_allocator(config)
 
         if getattr(self, "_use_kt_direct_load", False):
             config.load = True
@@ -492,7 +509,9 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
 
             gc.collect()
 
+        self._native_residency_config = config
         self.moe = self._moe_class(config)
+        self._verify_packed_weight_allocator(self.moe)
 
         self.cpu_infer.submit(self.moe.load_weights_task())
         self.cpu_infer.sync()
@@ -1108,6 +1127,10 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             raise RuntimeError("Weights not loaded. Call load_weights() first.")
         if not self._full_weight_grad:
             return  # No base weights to update in LoRA mode
+        if getattr(self, "_bf16_compute_retired", False):
+            raise RuntimeError("Restore BF16 compute copy before update_base_weights()")
+        if getattr(self, "_packed_suspended", False) or self.moe is None:
+            raise RuntimeError("Resume packed weights before update_base_weights()")
         if self.gate_proj_buf is None:
             raise RuntimeError("Base weight buffers not initialized. Call init_full_weight_grad_buffers() first.")
 
@@ -1163,6 +1186,10 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             down_proj=self.down_proj,
             physical_to_logical_map_cpu=physical_to_logical_map,
         )
+        # Clear temporary aliases so gate_proj_buf/up_proj_buf/down_proj_buf remain sole storage owners.
+        self.gate_proj = None
+        self.up_proj = None
+        self.down_proj = None
 
     def save_backward_weights_from_tensors(
         self,

@@ -689,6 +689,18 @@ class TP_MOE_SFT : public TP_MOE<T> {
   bool optimizer_grad_outputs_initialized_ = false;
 
  public:
+  // Caller must drain CPUInfer/backward/repack before retiring Python buffers.
+  // Always reset, even when a replacement allocation reuses the same address.
+  void invalidate_optimizer_grad_outputs() {
+    optimizer_grad_outputs_initialized_ = false;
+    optimizer_grad_output_ptrs_.fill(nullptr);
+    optimizer_grad_window_active_experts_.clear();
+    packed_grad_output_ptrs_.clear();
+    std::fill(packed_grad_gate_ptrs_.begin(), packed_grad_gate_ptrs_.end(), nullptr);
+    std::fill(packed_grad_up_ptrs_.begin(), packed_grad_up_ptrs_.end(), nullptr);
+    std::fill(packed_grad_down_ptrs_.begin(), packed_grad_down_ptrs_.end(), nullptr);
+  }
+
   TP_MOE_SFT(const MOESFTConfig& config)
       : Base(static_cast<const GeneralMOEConfig&>(config), make_sft_part_factory(config)), sft_config(config) {
     printf("Creating TP_MOE_SFT layer %d\n", config.layer_idx);
@@ -2111,6 +2123,12 @@ class TP_MOE_SFT : public TP_MOE<T> {
       for (int i = 0; i < tp_count; ++i) {
         tps[i]->reset_shared_backward_bb_owner();
         tps[i]->mark_backward_weights_unprepared();
+      }
+      if (sft_config.full_weight_packed) {
+        for (int i = 0; i < tp_count; ++i) {
+          tps[i]->set_physical_to_logical_map(config.physical_to_logical_map);
+        }
+        weights_loaded = true;
       }
       if (!config.share_backward_bb) {
         run_numa_job_checked("invalidate backward repack",

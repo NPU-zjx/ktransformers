@@ -87,6 +87,8 @@ def validate_packed_full_weight_storage(
     num_gpu_experts: int | None = 0,
     use_lora_experts: bool = False,
     check_lora_rank_in_full_mode: bool = True,
+    threadpool_count: int | None = None,
+    require_single_threadpool: bool = False,
 ) -> str:
     """Validate all preconditions required when kt_full_weight_storage='packed'."""
     mode = normalize_full_weight_storage(storage)
@@ -116,6 +118,11 @@ def validate_packed_full_weight_storage(
         )
     if bool(use_lora_experts):
         raise ValueError("kt_full_weight_storage='packed' does not support kt_use_lora_experts=True")
+    if require_single_threadpool and threadpool_count is not None and int(threadpool_count) != 1:
+        raise ValueError(
+            "kt_full_weight_storage='packed' requires kt_threadpool_count == 1 "
+            f"(got kt_threadpool_count={threadpool_count})"
+        )
     if os.environ.get("KT_SHM_HUB", "0") == "1":
         raise ValueError("kt_full_weight_storage='packed' is not supported when KT_SHM_HUB=1")
     if os.environ.get("KT_GPU_EXPERTS", "0") == "1":
@@ -374,6 +381,8 @@ class KTConfig:
     kt_wrap_fn: Callable[..., Any] | None = None
     kt_wrap_kwargs: dict[str, Any] | None = None
 
+    kt_packed_weight_allocator: str | None = None  # "legacy" | "mmap_slab"
+
     @classmethod
     def from_object(cls, obj: Any) -> "KTConfig":
         """Create KTConfig from a mapping or compatible public container."""
@@ -496,6 +505,20 @@ class KTConfig:
             raise ValueError(
                 "kt_weight_lifecycle must be one of ['ephemeral', 'persistent'], "
                 f"got {self.kt_weight_lifecycle!r}"
+            )
+        if self.kt_packed_weight_allocator is None:
+            self.kt_packed_weight_allocator = "legacy"
+        elif not isinstance(self.kt_packed_weight_allocator, str):
+            raise ValueError(
+                "kt_packed_weight_allocator must be 'legacy' or 'mmap_slab', "
+                f"got {self.kt_packed_weight_allocator!r}"
+            )
+        else:
+            self.kt_packed_weight_allocator = self.kt_packed_weight_allocator.strip().lower()
+        if self.kt_packed_weight_allocator not in {"legacy", "mmap_slab"}:
+            raise ValueError(
+                "kt_packed_weight_allocator must be one of ['legacy', 'mmap_slab'], "
+                f"got {self.kt_packed_weight_allocator!r}"
             )
 
         forwarded_policy = os.environ.get(_ACTIVATION_POLICY_ENV)
@@ -785,4 +808,6 @@ class KTConfig:
             num_gpu_experts=self.kt_num_gpu_experts,
             use_lora_experts=bool(self.kt_use_lora_experts),
             check_lora_rank_in_full_mode=False,
+            threadpool_count=self.kt_threadpool_count,
+            require_single_threadpool=self.kt_packed_weight_allocator == "mmap_slab",
         )
