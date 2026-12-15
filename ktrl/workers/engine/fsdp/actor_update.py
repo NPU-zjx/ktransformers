@@ -1054,6 +1054,8 @@ def main(config_path, batch_dir, folder, restore_from=None, resume_training=Fals
     elif plan["runtime"]["require_precision_gate"]:
         from ktrl.trainer.precision_gate import verify
         verify(config_path)
+    from ktrl.workers.engine.fsdp.hot_experts import configure_hot_experts
+    configure_hot_experts(plan["actor"])
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", timeout=timedelta(minutes=75), device_id=torch.device("cuda",rank))

@@ -13,7 +13,9 @@ Backward recomputes each GPU expert (replay + VJP).  Its dx / routing-weight
 partials are published like the forward output; dW stays on the GPU until rank
 0's CPU backward of the layer finished (so C++ lazy gradient clearing cannot
 race with it) and is then copied into the authoritative gradient (overwrite:
-first micro-batch of the optimizer window; GAS > 1 is rejected for now).
+first micro-batch of the optimizer window; legacy GAS > 1 is rejected).
+Packed training instead reuses the selected weight slots for dW and merges
+on rank zero after a rendezvous, including subsequent microbatches.
 
 Ownership is unchanged: parameters, gradients and optimizer state stay on the
 CPU; GPUs only hold transient weight slots, activations and per-layer dW.
@@ -22,12 +24,19 @@ CPU; GPUs only hold transient weight slots, activations and per-layer dW.
 from __future__ import annotations
 
 import os
+import time
 
 import torch
 
+from . import expert_timing
 from .gpu_experts import ExpertWeights, ExpertWeightSupply, expert_backward, expert_forward
 from .hub_io import HubIO
+from .packed_hot import PackedExpertStage
 from .placement import CPU, CostModel, plan_layer
+
+
+def packed_hot_enabled() -> bool:
+    return os.environ.get("KT_PACKED_GPU_EXPERTS") == "1"
 
 
 def gpu_experts_enabled() -> bool:
@@ -51,6 +60,10 @@ class GpuOffload:
         self.rank = hub_io.rank
         self.device = device
         self.num_gpus = num_gpus
+        self.stage = None
+        if packed_hot_enabled():
+            capacity = os.environ.get("KT_GPU_EXPERTS_TOPK") or os.environ["KT_PACKED_GPU_EXPERTS_CAPACITY"]
+            self.stage = PackedExpertStage(self.hub, int(capacity))
         self.model: CostModel | None = None  # built from the first layer's geometry
         self._supply: ExpertWeightSupply | None = None
         self._pending_dw: dict[int, list[tuple[int, ExpertWeights]]] = {}
@@ -85,10 +98,42 @@ class GpuOffload:
                         self.hub.allocate(name, tuple(src.shape), src.dtype)
         return self.hub.get(f"gpu.{kind}.R{rank}")
 
+    def selected(self, layer_idx: int) -> list[int]:
+        return torch.nonzero(self.plan(layer_idx, 0) >= 0).flatten().tolist()
+
+    def merge_packed(self, backend, layer_idx: int) -> None:
+        experts = self.selected(layer_idx)
+        start = time.perf_counter() if expert_timing.enabled() else None
+        self.stage.merge(
+            backend, experts, self._cpu_active[layer_idx],
+            accumulate=backend._last_accumulate_optimizer_grads,
+        )
+
+        if start is not None:
+            expert_timing.record(self.rank, kind="packed_merge", layer=layer_idx, experts=len(experts),
+                                 seconds=time.perf_counter() - start)
+
+    def _slots(self, layer_idx: int, experts):
+        if self.stage is None:
+            return experts
+        indices = {e: idx for idx, e in enumerate(self.selected(layer_idx))}
+        return [indices[e] for e in experts]
+
+    def _stream(self, layer_idx, routes):
+        gate, up, down = self.weights(layer_idx)
+        supply = self.supply(gate.shape[1], gate.shape[2])
+        slots = self._slots(layer_idx, [r[0] for r in routes])
+        for route, (_, weight) in zip(routes, supply.iterate(slots, gate, up, down), strict=True):
+            yield route[0], route[1], route[2], weight
+
     def weights(self, layer_idx: int):
+        if self.stage is not None:
+            return self.stage.buffers()
         return tuple(self.hub.get(f"L{layer_idx}.{n}") for n in ("gate_proj", "up_proj", "down_proj"))
 
     def grads(self, layer_idx: int):
+        if self.stage is not None:
+            return self.stage.buffers()
         return tuple(self.hub.get(f"L{layer_idx}.grad_{n}") for n in ("gate_proj", "up_proj", "down_proj"))
 
     def supply(self, intermediate: int, hidden: int) -> ExpertWeightSupply:
@@ -103,16 +148,28 @@ class GpuOffload:
                 return st["rows"] - st["gpu_rows"]
         return None
 
-    def make_plan(self, layer_idx: int, total_qlen: int, num_experts: int) -> torch.Tensor:
+    def make_plan(self, layer_idx: int, total_qlen: int, num_experts: int, backend=None) -> torch.Tensor:
         """Rank 0: compute + publish the plan; return masked expert ids for the CPU."""
         ids = self.route_ids()[:total_qlen]
         valid = (ids >= 0) & (ids < num_experts)
         counts = torch.bincount(ids[valid], minlength=num_experts)
         if self.model is None:
-            gate = self.hub.get(f"L{layer_idx}.gate_proj")
-            self.model = CostModel.from_env(hidden=int(gate.shape[2]), intermediate=int(gate.shape[1]))
+            if self.stage is None:
+                gate = self.hub.get(f"L{layer_idx}.gate_proj")
+                hidden, intermediate = gate.shape[2], gate.shape[1]
+            else:
+                hidden, intermediate = backend.hidden_size, backend.moe_intermediate_size
+            self.model = CostModel.from_env(hidden=int(hidden), intermediate=int(intermediate))
         plan = plan_layer(counts, self.num_gpus, model=self.model, fixed_topk=_fixed_topk(layer_idx))
         self.plan(layer_idx, num_experts).copy_(plan)
+        if self.stage is not None:
+            experts = self.selected(layer_idx)
+            start = time.perf_counter() if expert_timing.enabled() else None
+            self.stage.load(backend, experts)
+            if start is not None:
+                expert_timing.record(self.rank, kind="packed_load", layer=layer_idx, experts=len(experts),
+                                     seconds=time.perf_counter() - start, total_qlen=total_qlen,
+                                     counts=counts.tolist(), owners=plan.tolist())
         self.partial("out", 0)  # publish all partial slabs before peers need them
         on_gpu = torch.zeros(num_experts + 1, dtype=torch.bool)
         on_gpu[:num_experts] = plan >= 0
@@ -169,12 +226,8 @@ class GpuOffload:
             return 0, 0
         x_all = HubIO.read_rows(self.io.io("input"), 0, total_qlen, self.device)
         w_all = HubIO.read_rows(self.io.io("weights"), 0, total_qlen, self.device)
-        gate, up, down = self.weights(layer_idx)
         acc = torch.zeros(total_qlen, x_all.shape[1], device=self.device, dtype=torch.float32)
-        sup = self.supply(gate.shape[1], gate.shape[2])
-        by_e = {e: (t, s) for e, t, s in routes}
-        for e, w in sup.iterate([r[0] for r in routes], gate, up, down):
-            tok, slot = by_e[e]
+        for _, tok, slot, w in self._stream(layer_idx, routes):
             y = expert_forward(x_all[tok], w)
             acc.index_add_(0, tok, y.float() * w_all[tok, slot].float().unsqueeze(-1))
         HubIO.write_rows(out_slab, acc.to(out_slab.dtype), 0)
@@ -190,13 +243,9 @@ class GpuOffload:
         x_all = HubIO.read_rows(self.io.io("input"), 0, total_qlen, self.device)
         w_all = HubIO.read_rows(self.io.io("weights"), 0, total_qlen, self.device)
         gy_all = HubIO.read_rows(self.io.io("grad_output"), 0, total_qlen, self.device)
-        gate, up, down = self.weights(layer_idx)
         dx_acc = torch.zeros(total_qlen, x_all.shape[1], device=self.device, dtype=torch.float32)
         da_acc = torch.zeros(total_qlen, w_all.shape[1], device=self.device, dtype=torch.float32)
-        sup = self.supply(gate.shape[1], gate.shape[2])
-        by_e = {e: (t, s) for e, t, s in routes}
-        for e, w in sup.iterate([r[0] for r in routes], gate, up, down):
-            tok, slot = by_e[e]
+        for e, tok, slot, w in self._stream(layer_idx, routes):
             dx, da, dw = expert_backward(x_all[tok], w_all[tok, slot], gy_all[tok], w, dw_scale=dw_scale)
             dx_acc.index_add_(0, tok, dx.float())
             da_acc[tok, slot] = da
@@ -211,7 +260,8 @@ class GpuOffload:
         if not pending:
             return
         g_gate, g_up, g_down = self.grads(layer_idx)
-        for e, dw in pending:
+        slots = self._slots(layer_idx, [e for e, _ in pending])
+        for e, (_, dw) in zip(slots, pending, strict=True):
             g_gate[e].copy_(dw.gate, non_blocking=True)
             g_up[e].copy_(dw.up, non_blocking=True)
             g_down[e].copy_(dw.down, non_blocking=True)

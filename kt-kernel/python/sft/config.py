@@ -123,9 +123,17 @@ def validate_packed_full_weight_storage(
             "kt_full_weight_storage='packed' requires kt_threadpool_count == 1 "
             f"(got kt_threadpool_count={threadpool_count})"
         )
-    if os.environ.get("KT_SHM_HUB", "0") == "1":
+    hot = os.environ.get("KT_PACKED_GPU_EXPERTS") == "1"
+    hub = os.environ.get("KT_SHM_HUB") == "1"
+    gpu = os.environ.get("KT_GPU_EXPERTS") == "1"
+    if hot:
+        fixed = os.environ.get("KT_GPU_EXPERTS_TOPK")
+        capacity = os.environ.get("KT_PACKED_GPU_EXPERTS_CAPACITY")
+        if not hub or not gpu or bool(fixed) == bool(capacity) or int(fixed or capacity) <= 0:
+            raise ValueError("Packed hot experts require SHM, GPU experts and exactly one positive top-k or capacity")
+    if hub and not hot:
         raise ValueError("kt_full_weight_storage='packed' is not supported when KT_SHM_HUB=1")
-    if os.environ.get("KT_GPU_EXPERTS", "0") == "1":
+    if gpu and not hot:
         raise ValueError("kt_full_weight_storage='packed' is not supported when KT_GPU_EXPERTS=1")
     if os.environ.get("KT_DEBUG_DUMP_DIR"):
         raise ValueError("kt_full_weight_storage='packed' is not supported when KT_DEBUG_DUMP_DIR is set")

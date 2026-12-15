@@ -1,0 +1,84 @@
+"""Verify the packed hot path against the native AMX packer, including GAS and window reset."""
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from kt_kernel.sft.packed_hot import PackedExpertStage
+from test_sft_packed_full_weight import _make_cpu, _make_moe
+
+
+class FakeHub:
+    def __init__(self):
+        self._tensors = {}
+
+    def allocate(self, name, shape, dtype):
+        self._tensors[name] = torch.empty(shape, dtype=dtype)
+
+    def get(self, name):
+        return self._tensors[name]
+
+
+@pytest.mark.parametrize("h,i", [(128, 96), (2048, 768), (1856, 288)])
+def test_packed_hot_expert_native_layout_and_gas(h, i):
+    cpu = _make_cpu(1, 4)
+    count = 4
+    ids = torch.arange(count)
+    moe = _make_moe(cpu, E=count, H=h, I=i, top_k=2, max_len=16, packed=True, p2l_map=ids, load=False)
+    backend = SimpleNamespace(
+        layer_idx=3, hidden_size=h, moe_intermediate_size=i, threadpool_count=1, num_experts=count,
+        is_packed_full_weight=True, _physical_to_logical_map_cpu=ids,
+    )
+    stage = PackedExpertStage(FakeHub(), 2)
+    names = ["gate", "up", "down"]
+    shapes = [(i, h), (i, h), (h, i)]
+    weights = []
+    grads = []
+    expected = []
+
+    def pack(x, name):
+        result = torch.empty_like(x).flatten()
+        moe.pack_pool_buffer(x.data_ptr(), result.data_ptr(), name, 0)
+        return result
+
+    for name, shape in zip(names, shapes):
+        x = torch.randn(count, *shape, dtype=torch.bfloat16)
+        weights.append(x)
+        setattr(backend, name + "_proj_buf", pack(x, name))
+        grads.append(torch.zeros(x.numel(), dtype=x.dtype))
+        setattr(backend, "grad_" + name + "_proj_buf", grads[-1])
+        expected.append(torch.zeros_like(x))
+
+    # CPU->GPU, GPU->CPU, GPU->GPU, GPU->inactive and a new window.
+    cpu_window = set()
+    for hot, active, accumulate in [([0, 1], {2}, False), ([1, 2], {0}, True),
+                                     ([3], {1}, False), ([], {2}, True), ([], set(), False)]:
+        stage.load(backend, hot)
+        for row, x, ref, grad, name in zip(stage.buffers(), weights, expected, grads, names):
+            if not accumulate:
+                ref.zero_()
+                for e in cpu_window:
+                    grad.view(count, -1)[e].zero_()
+            for slot, expert in enumerate(hot):
+                assert torch.equal(row[slot].view(torch.int16), x[expert].view(torch.int16))
+                row[slot].normal_()
+                ref[expert].add_(row[slot])
+            for e in active:
+                if accumulate:
+                    ref[e].add_(1)
+                    grad.view(count, -1)[e].add_(1)
+                else:
+                    ref[e].fill_(1)
+                    grad.view(count, -1)[e].fill_(1)
+        cpu_window = cpu_window | active if accumulate else active
+        stage.merge(backend, hot, active, accumulate=accumulate)
+        for ref, grad, name in zip(expected, grads, names):
+            assert torch.equal(pack(ref, name).view(torch.int16), grad.view(torch.int16))
+    assert len(stage.hub._tensors) == 3
+    with pytest.raises(RuntimeError, match="two gradient writers"):
+        stage.merge(backend, [1], {1}, accumulate=True)
+    with pytest.raises(ValueError, match="selection"):
+        stage.load(backend, [0, 1, 2])
+    backend._physical_to_logical_map_cpu = ids.flip(0)
+    with pytest.raises(ValueError, match="identity"):
+        stage.load(backend, [0])

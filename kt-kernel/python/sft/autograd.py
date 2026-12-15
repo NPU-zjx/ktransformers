@@ -18,7 +18,7 @@ from .dist_utils import (
 )
 from . import expert_timing
 from .debug_dump import dump_backward, dump_dw, dump_forward
-from .gpu_offload import get_gpu_offload, gpu_experts_enabled
+from .gpu_offload import get_gpu_offload, gpu_experts_enabled, packed_hot_enabled
 from .hub_io import get_hub_io
 from .shm_hub import shm_hub_enabled
 from .base import RETURN_BUFFER_VIEW
@@ -214,7 +214,8 @@ class KTMoEFunction(torch.autograd.Function):
                     if use_slab:
                         _poison_checkpoint_cache(wrapper, exc)
             offload = (
-                get_gpu_offload(hub_io, original_device, world_size) if gpu_experts_enabled() and training else None
+                get_gpu_offload(hub_io, original_device, world_size)
+                if gpu_experts_enabled() and (training or packed_hot_enabled()) else None
             )
             gpu_partials = offload is not None and not reuse_cached_forward
             # Without GPU experts peers only need rank 0; with them everybody's partial.
@@ -461,9 +462,11 @@ class KTMoEFunction(torch.autograd.Function):
                             )
                         gpu_error = None
                         try:
-                            if getattr(
-                                ctx.wrapper, "_last_accumulate_optimizer_grads", False
-                            ) and offload.gpus_with_work(ctx.layer_idx, num_experts):
+                            if (
+                                offload.stage is None
+                                and getattr(ctx.wrapper, "_last_accumulate_optimizer_grads", False)
+                                and offload.gpus_with_work(ctx.layer_idx, num_experts)
+                            ):
                                 raise NotImplementedError("KT_GPU_EXPERTS does not support gradient accumulation yet")
                             t0 = time.perf_counter()
                             with torch.profiler.record_function("kt.sft.gpu_experts_backward"):
@@ -484,7 +487,8 @@ class KTMoEFunction(torch.autograd.Function):
                             ctx.wrapper.sync_backward()
                         if gpu_error is not None:
                             raise gpu_error
-                        offload.clear_stale_gpu_grads(ctx.layer_idx, num_experts)
+                        if offload.stage is None:
+                            offload.clear_stale_gpu_grads(ctx.layer_idx, num_experts)
                     _record_cpu(ctx.layer_idx, "cpu_bwd", total_qlen, ctx.wrapper)
                     authoritative_grad_published = ctx.authoritative_optimizer_grads
                 except Exception as exc:
@@ -534,6 +538,14 @@ class KTMoEFunction(torch.autograd.Function):
                     except Exception as exc:
                         flush_error = exc
                     hub_io.signal.rendezvous(flush_error, context=f"Layer {ctx.layer_idx} GPU expert dW flush")
+                    if offload.stage is not None:
+                        merge_error = None
+                        if rank == 0:
+                            try:
+                                offload.merge_packed(ctx.wrapper, ctx.layer_idx)
+                            except Exception as exc:
+                                merge_error = exc
+                        hub_io.signal.rendezvous(merge_error, context=f"Layer {ctx.layer_idx} packed dW merge")
                     gpus = offload.gpus_with_work(ctx.layer_idx, num_experts)
                 gi_rows = hub_io.read_rows(hub_io.io("grad_input"), offsets[rank], qlen, ctx.original_device)
                 gw_rows = hub_io.read_rows(hub_io.io("grad_weights"), offsets[rank], qlen, ctx.weights_device)
@@ -544,9 +556,7 @@ class KTMoEFunction(torch.autograd.Function):
                 # Match the NCCL path, which rounds routing-weight grads to BF16.
                 grad_weights = gw_rows.to(dtype=torch.bfloat16).view(ctx.weights_shape).to(dtype=ctx.weights_dtype)
                 dump_backward(ctx.layer_idx, rank, gi_rows, gw_rows)
-                if rank == 0:
-                    if getattr(ctx.wrapper, "is_packed_full_weight", False):
-                        raise RuntimeError("KT_DEBUG_DUMP_DIR dump_dw is not supported when kt_full_weight_storage='packed'")
+                if rank == 0 and not getattr(ctx.wrapper, "is_packed_full_weight", False):
                     dump_dw(
                         ctx.layer_idx,
                         (ctx.wrapper.grad_gate_proj_buf, ctx.wrapper.grad_up_proj_buf, ctx.wrapper.grad_down_proj_buf),

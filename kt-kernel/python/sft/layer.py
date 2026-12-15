@@ -43,7 +43,7 @@ from .dist_utils import (
     _qlen_offsets,
 )
 from . import expert_timing
-from .gpu_offload import get_gpu_offload, gpu_experts_enabled
+from .gpu_offload import get_gpu_offload, gpu_experts_enabled, packed_hot_enabled
 from .hub_io import get_hub_io
 from .shm_hub import shm_hub_enabled
 
@@ -476,7 +476,9 @@ class KTMoELayerWrapper(nn.Module):
 
         # Use KTMoEFunction whenever backward is needed so KT backward and LoRA
         # gradient paths remain connected.
-        if use_autograd_path:
+        if use_autograd_path or (dist_on and packed_hot_enabled()):
+            # Packed old-policy evaluation must combine the same GPU partials
+            # as the train forward, even though it needs no backward cache.
             # A requires-grad sentinel keeps the custom autograd node alive on
             # non-rank-0 fused/full ranks that intentionally own no KT params.
             lora_ref = hidden_states.new_empty((), requires_grad=(train_lora or full_weight_grad))
@@ -497,7 +499,9 @@ class KTMoELayerWrapper(nn.Module):
                 if self.wrapper.gate_proj_buf is not None:
                     lora_ref = self.wrapper.gate_proj_buf
 
-            with torch.profiler.record_function("kt.sft.autograd_apply_and_cpu_sync"):
+            with torch.set_grad_enabled(use_autograd_path), torch.profiler.record_function(
+                "kt.sft.autograd_apply_and_cpu_sync"
+            ):
                 moe_output = KTMoEFunction.apply(
                     hidden_states,
                     topk_ids,
@@ -899,7 +903,9 @@ class KTMoELayerWrapper(nn.Module):
                     try:
                         if offload is not None:
                             with torch.profiler.record_function("kt.sft.gpu_experts_plan"):
-                                cpu_ids = offload.make_plan(self.layer_idx, total_qlen, self.moe_config.expert_num)
+                                cpu_ids = offload.make_plan(
+                                    self.layer_idx, total_qlen, self.moe_config.expert_num, self.wrapper
+                                )
                         else:
                             cpu_ids = hub_io.io("expert_ids")[:total_qlen]
                         self.wrapper.submit_forward(
@@ -1069,9 +1075,16 @@ class KTMoELayerWrapper(nn.Module):
             return gpu_output, None
 
     def _kt_gpu_offload(self, hub_io, device, world_size, save_for_backward, checkpoint_action):
-        """GPU expert worker when KT_GPU_EXPERTS=1 (hub mode, checkpoint CPU-retain only)."""
-        if not gpu_experts_enabled() or not save_for_backward:
-            # Inference / no-grad forwards stay on the CPU path (no partial combine there).
+        """Choose a worker independently of whether the CPU saves a backward cache."""
+        if not gpu_experts_enabled():
+            return None
+        if packed_hot_enabled():
+            # Both checkpoint passes must run the same split. Only the replay
+            # needs a CPU backward cache, so the first pass still submits False.
+            if self._kt_activation_policy.cpu != "recompute" or self._kt_activation_policy.gpu != "recompute":
+                raise RuntimeError("Packed hot experts require both CPU and GPU recompute")
+            return get_gpu_offload(hub_io, device, world_size)
+        if not save_for_backward:
             return None
         if checkpoint_action not in ("cache_first_forward", "reuse_recompute"):
             raise RuntimeError("KT_GPU_EXPERTS requires gradient checkpointing with the CPU-retain activation policy")
