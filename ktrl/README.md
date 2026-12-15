@@ -1,0 +1,95 @@
+# KTRL
+
+KTRL 在 KT 原生推理和微调能力上实现同步在线 GRPO。`ktrl run` 由同一个控制器驱动 KT-SGLang rollout、奖励和优势计算、FSDP2 Actor 更新及权重发布。
+
+## 当前状态（2026-11-27）
+
+Qwen3-30B-A3B 的同步在线 GRPO 已在四卡 RTX 4090 D 上完成 6 个在线批次，其中 5 个非零优势有效轮、10 次优化器更新，最终发布 v10。生成、SQL 奖励、整批冻结 old logp、minibatch 更新和权重发布由控制器自动串联。Actor 与优化器跨轮保留，rollout 阶段通过 parking 将 GPU 训练状态转移至 CPU，训练前恢复。
+
+本次发布包含 Qwen3Moe、SynSQL 执行奖励、BF16 分片梯度累积、rollout 阶段释放 Actor 训练状态显存、AMX 专家权重缓冲释放修复及 profiling。85 项 Linux 离线回归通过。历史 35B 多轮及 checkpoint 恢复记录见 [运行证据](docs/multi-round-status.md)。上述运行结果证明已验证配置的在线执行能力，长期学习效果、奖励可靠性和训推数值一致性仍待独立验收。
+
+四项主要修改及验收边界见 [KTRL 1.1.0 发布说明](docs/release-1.1.0.md)。
+
+开发与发布采用 [本机主仓库流程](docs/local-primary-workflow.md)。正式性能数据应注明模型、卡数、实际 token 数、精度和运行 ID。
+
+## 多轮如何自动接续
+
+1. [在线控制器](trainer/online_native.py) 从 base 策略 `v0` 启动 KT-SGLang，从配置指定的训练 Parquet 按 seed 打乱行号，每轮按配方取下一批题并现场生成回答。每个选中的数据行只消费一次。数据本身的重复题按原始行保留。
+2. [批次构造](trainer/online_batch.py) 直接读取服务返回的回答 token ID，按 data_source 计算数学、QA 或 SQL 奖励及组内 GRPO 优势。固定回答回放属于独立的 Actor 验证入口。
+3. 控制器等 rollout 排空并释放其显存，再把当轮批次交给 [FSDP2 Actor](workers/engine/fsdp/actor_update.py)。Actor 默认在整批更新前一次性计算并固定所有回答的 old logp，然后按 ppo_mini_batch_size 和 ppo_epochs 循环；每个 minibatch 按 GAS 完成反向、CPU/GPU 联合梯度裁剪和一次 AdamW 更新。所有 epoch 共享同一份只读 old logp。常驻模式在同一次 Trainer 调用中保留模型、优化器和调度器。
+4. Actor 完成本轮所有 minibatch/epoch 后导出一次模型权重。控制器恢复 rollout，通过[权重发布](weights/serving.py)将 CPU 专家直接加载到 CPU，并由原生 TP 加载器更新 GPU 参数。发布核对权重清单和每个 TP rank 的版本，重捕获 CUDA Graph。下一批用已发布的策略生成。整个批次优势均为零时记录并跳过优化器更新，策略版本保持不变。
+
+训练和推理共用逐层专家放置。路由专家留在 CPU。常驻模式每轮导出模型供推理发布，导出大小取决于模型；35B 历史约70.86 GiB。多轮运行在确认新版发布后仅移除本次运行被替代的权重分片，保留发布清单、日志和压缩的原始生成证据。trainer.save_freq（0 表示关闭）指定每隔多少个已更新的 RL 轮次保存完整状态；其余轮次只导出模型。--resume-from 指向已成功发布、带 ktrl-resume.json 的完整 checkpoint，恢复时使用新的输出目录。模型、数据、优化器/PPO 配置必须匹配，trainer.steps 表示整个数据计划的批数。trainer.keep_full_checkpoints 默认保留本次运行最新 1 个完整 checkpoint，只在较新完整状态成功发布后删除过期二进制；JSON、日志保留。旧运行及恢复来源目录不自动删除。保存时需预留新旧完整状态同时存在的磁盘空间。完整 checkpoint 恢复已在真实 GPU 上执行：从 checkpoint-20 恢复后继续完成第 11–19 个有更新的 RL 轮次；详见下方证据快照。
+
+## 入口与环境
+
+在单台 Linux GPU 主机上，按仓库的 KT 安装说明准备支持 KT 的 PyTorch、Transformers、Accelerate 和原生 SGLang 环境，安装 PyYAML 与 PyArrow，并初始化锁定的 `third_party/sglang` 子模块。Actor 已有 Qwen3.5 MoE 历史运行和 Qwen3Moe 30B SynSQL 在线运行证据。
+
+
+复制[示例配方](../examples/ktrl/qwen36_35b_grpo.yaml)，替换 `actor_rollout_ref.model.path` 和 `data.train_file`。模型目录需有 `config.json` 和本地权重。Parquet 需有聊天格式的 `prompt`、`data_source=math_dapo` 及 `reward_model.ground_truth`。路径支持绝对路径或相对配方目录。
+
+```bash
+python3 -B -m ktrl run --config ./my-recipe.yaml --dry-run
+```
+
+`trainer.steps` 或 `--steps` 指定要消费的批次数。每个 PPO minibatch 的回答数须等于 Actor rank 数 × GAS（每 rank 每微批一条回答）。actor.ppo_mini_batch_size 按 prompt 数配置，与 veRL 当前同步入口一致，实际乘以 responses_per_prompt；必须整除 prompts_per_step。每轮优化器次数 = prompts_per_step / ppo_mini_batch_size × ppo_epochs。trainer.optimizer_schedule_steps 需覆盖所有优化器更新；常数学习率调度器按 veRL 的轮末节奏推进。TP、Actor rank 数、题数、每题回答数和长度上限均从配方读取。两步以上默认启用常驻 Actor。
+
+`runtime.python` 默认使用当前解释器。`runtime.actor_pythonpath`、`runtime.rollout_pythonpath` 和 `runtime.library_paths` 可追加用户自己的依赖目录。`runtime.cuda_visible_devices` 可指定 GPU，缺省继承环境。`runtime.export_min_free_gib` 可设定导出前的剩余磁盘下限。实验室可显式设置 `runtime.require_precision_gate: true`，用配方旁的验收文件锁定源码与证据。公共配方默认关闭此门槛。
+
+```bash
+python3 -B -m ktrl run --config ./my-recipe.yaml --output-dir ./runs/rl-a01
+```
+
+## Actor 精度
+
+对齐实验在 `actor_rollout_ref.actor` 显式设置以下字段。
+
+```yaml
+reduce_dtype: bfloat16
+gradient_accumulation_dtype: bfloat16
+precision:
+  gpu:
+    keep_fp32_master: true
+    adam_state_dtype: float32
+  cpu_expert:
+    keep_fp32_master: true
+    adam_state_dtype: float32
+```
+
+- GPU 计算用 BF16。已有的 `reduce_dtype` 控制规约，`gradient_accumulation_dtype` 控制跨微批 GPU 累积，两者缺省为 FP32。CPU 专家继续使用 KT 的 BF16 梯度缓冲。
+- 每个微批由 FSDP2 规约，直接在与参数分片同 dtype 的梯度上累积。BF16 累积模式保留 BF16 模型参数分片，AdamW 用最多 262144 元素一块的 FP32 更新工作区。启用 GPU master 会另外持有一份分片 FP32 权重。FP32 累积模式直接更新 FP32 参数分片。
+- 两端默认保留 FP32 master 和 FP32 m/v。关闭 master 后，每步的 FP32 权重更新结果舍入回 BF16，可能丢失小更新。BF16 m/v 同样在每步写回时舍入，更新运算仍为 FP32。
+- GPU FP32 累积要求保留 FP32 权重分片。CPU 专家开启 `retire_actor_bf16_compute_copy` 要求 CPU 专家保留 FP32 master 和 FP32 Adam m/v。KT 的释放预检会验证这三份状态。配置解析会拒绝冲突组合。
+- 完整检查点须保持相同的权重和 Adam 状态布局。旧 BF16 累积实现的 GPU FP32 权重存在模型参数中，与新版 BF16 模型参数及独立 FP32 master 的检查点布局不同。现有模型权重可用于初始化新训练。恢复优化器须用与检查点匹配的布局。
+
+各 rank 的 `gpu_gradient_accumulation` 事件记录每个微批实际观察到的 GPU 及 CPU 专家梯度 dtype。更新记录包含实际 master 和 m/v dtype。跨框架精度对齐还需对 KT native SFT 与 veRL 采集对应证据。
+
+## Actor 激活重算
+
+Actor 激活重算通过 `actor_rollout_ref.actor.activation_recompute` 设置，GPU 与 CPU 专家默认为 `true`。示例可直接合并到训练配置。
+
+```yaml
+actor_rollout_ref:
+  actor:
+    activation_recompute:
+      gpu: true         # true | false
+      cpu_expert: true  # true | false
+```
+
+两侧都开启时，GPU 与 CPU 专家都重算。仅 GPU 开启时，CPU 专家保留激活，并在 GPU 重算时复用首次前向的 CPU 输出。两侧都关闭时，保留两侧需要的激活。当前 KT 后端要求 CPU 专家重算依赖 GPU checkpointing，关闭 CPU 专家重算则要求所有 routed experts 在 CPU。旧检查点缺少该字段时按原行为视为两侧开启。
+
+## 证据与验收
+
+当前多轮正式运行及 checkpoint 恢复证据见[正式多轮运行证据快照](docs/multi-round-status.md)。以下两轮数据仅是早期版本的历史验收，不代表当前轮数或功能上限。
+
+2026-11-09，`rl-resident-a04` 控制器退出 0，两轮在线优化器更新为 `[1, 2]`。第二轮生成用 `v1`，八个 Actor rank 与优化器对象跨轮保持一致，第二轮反向前 204 个参数和优化器状态抽样位置逐值一致。最终用 `v2` 生成 32 token，八个 rollout rank 均有实际 CUDA Graph 回放。两轮端到端约 73 分 32 秒。
+
+上述两轮是 KTRL1.0.1 的历史验收。新运行的 `accepted.json` 记录实际优化器更新数，`data-cursor.json` 记录消耗批数，`prompt-provenance.json` 记录数据哈希和原始行号顺序。每轮另保留阶段耗时、Actor 跨轮检查、发布证明、回放及显存采样。
+
+训推 logp 偏差单独记录。`algorithm.rollout_correction.bypass_mode` 默认 `false`，由 Actor 重算 old logp，与 GPU 对照一致。设为 `true` 时直接使用 KT-SGLang 已记录的逐 token logp，不使用 Actor 计算的概率作为 old；当前审计模式仍额外执行整批 Actor 前向以记录训推差异，因此不宣称这条模式已经节省前向开销。GRPO 的策略比率直接比较当前 Actor 与 rollout。`rollout_is: token` 是 Actor 重算模式的独立校正选项，不能和 bypass 同时开启。两个可选路径仍待 GPU 验收。运行 `python3 -B -m ktrl.trainer.metrics "$RUN_DIR"` 可汇总已完成批次的指标。[离线回归](../tests/ktrl/README.md)
+
+## 当前变更验收状态
+
+35B 历史正式运行采用整批冻结 old logp、ppo_epochs=2、每轮两次优化器更新；已完成多轮在线执行和完整 checkpoint 恢复接续。当前正式配置每个 epoch 只有一个 minibatch，因此这条长跑不能单独证明所有多 minibatch 配置。source.json 保存实际仓库路径、HEAD、工作树状态和 Python 源码摘要，launch.json 保存各子进程环境。运行中源码变化会阻止后续轮次，避免混用版本。配置中未实现的 ref/critic=true 会直接报错；不宣称支持参考模型 KL、奖励模型、多机或异步训练。
+
+metrics.jsonl 自动记录已完成/跳过批次的奖励、回答正确率、长度、零信号比例、loss、梯度和训推差异。actor/optimizer-steps/ 保留每次优化器更新的证据，events-rank*.jsonl 记录各 minibatch 的 ratio 与实际 clip 比例。ratio=1 或 clip 比例0不是报错，不能为了触发clip伪造旧概率或修改奖励。

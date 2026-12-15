@@ -15,6 +15,8 @@
 
 KTransformers 是一个专注于通过 CPU-GPU 异构计算实现大语言模型高效推理和微调的研究项目。目前两个面向用户的能力都来自 kt-kernel 源码目录：[推理](./kt-kernel/README.md) 和 [SFT](./doc/en/SFT/KTransformers-Fine-Tuning_Quick-Start.md)。
 
+[KTRL](./ktrl/README.md) 提供在线 GRPO 训练，使用 KT-SGLang 生成回答，结合 FSDP2 训练与 CPU 专家更新。参见[示例配置](./examples/ktrl/)。
+
 ## 🔥 更新
 
 * **2026 年 10 月 8 日**：公开 **KTransformers-FineTune（KT-FT）** 作者预印本，介绍通过布局优化与动态调度实现高效 MoE 异构协同微调的方法。[论文与引用](./papers/kt-ft/README_ZH.md) · [PDF](./papers/kt-ft/ktransformers-finetune.pdf)。

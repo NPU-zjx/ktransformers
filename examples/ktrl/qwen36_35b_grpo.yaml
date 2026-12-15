@@ -1,0 +1,44 @@
+# KTRL Phase 1. Both roles use the same expert IDs on each device type.
+algorithm:
+  adv_estimator: grpo
+expert_placement:
+  strategy: uniform
+  gpu_experts_per_layer: 0
+actor_rollout_ref:
+  model:
+    path: /path/to/Qwen3.6-35B-A3B
+    dtype: bfloat16
+  rollout:
+    name: sglang
+    tp_size: 8
+    kt_method: BF16
+    kt_cpuinfer: 32
+    kt_threadpool_count: 2
+  actor:
+    strategy: fsdp2
+    world_size: 8
+    training_scope: full
+    nonexpert_parameter_dtype: float32  # Match native SFT pure_bf16=false; KT experts remain BF16.
+    kt_num_threads: 48
+    kt_threadpool_count: 1
+  ref:
+    enabled: false
+    strategy: fsdp2
+critic:
+  enabled: false
+  strategy: fsdp2
+data:
+  train_file: /path/to/train.parquet
+  prompts_per_step: 8
+  responses_per_prompt: 4
+  max_response_tokens: 8192
+  max_prompt_tokens: 1024
+  context_length: 9216
+  seed: 42
+  overlong_buffer_tokens: 256  # Frozen original GPU RL recipe; maximum is 8192.
+trainer:
+  steps: 32
+  gradient_accumulation_steps: 4
+  optimizer_schedule_steps: 418
+profiling:
+  preset: light
