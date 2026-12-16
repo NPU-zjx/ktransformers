@@ -196,6 +196,47 @@ class GpuExpertTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tp_views(None, weights(0).gate_proj_buf, 0, 0, 3)
 
+    def test_native_gpu_requires_full_uniform_rollout(self):
+        from ktrl.workers.rollout.sglang.config import plan_rollout
+        with tempfile.TemporaryDirectory() as folder:
+            model = dict(path=folder, dtype="bfloat16", architecture="Qwen3MoeForCausalLM",
+                         routed_experts_per_moe_layer=4)
+            def plan(count, **extra):
+                config = dict(kt_num_gpu_experts=count, **extra)
+                _, placement = role_placements({}, {"rollout": config}, model)
+                return plan_rollout(config, model, Path(folder), placement)
+            self.assertEqual(plan(4)["server_args"]["kt_num_gpu_experts"], 4)
+            self.assertNotIn("native_gpu_moe", plan(4, native_gpu_moe=False))
+            direct = plan(4, native_gpu_moe=True)
+            self.assertTrue(direct["native_gpu_moe"])
+            self.assertEqual(direct["expert_placement"]["gpu"]["count"], 4)
+            self.assertFalse(any(k.startswith("kt_") for k in direct["server_args"]))
+            for count in (0, 2):
+                with self.assertRaisesRegex(ValueError, "native_gpu_moe"):
+                    plan(count, native_gpu_moe=True)
+            with self.assertRaises(ValueError):
+                plan(4, native_gpu_moe="yes")
+            with self.assertRaises(ValueError):
+                plan(4, native_gpu_moe=True, kt_weight_path=str(Path(folder).parent))
+
+    def test_native_gpu_refuses_remapped_or_incomplete_layers(self):
+        from ktrl.weights.gpu_projection import native_gpu_layers, layer_id
+        model = type("Qwen3MoeForCausalLM", (), {})()
+        model.config = NS(num_experts=4, num_hidden_layers=1)
+        moe = NS(layer_id=0, num_experts=4, num_local_experts=4, moe_ep_size=1,
+                 moe_tp_rank=0, moe_tp_size=2, quant_method=None)
+        model.model = NS(layers=[NS(mlp=NS(experts=moe))])
+        self.assertEqual(layer_id(*native_gpu_layers(model, 4)[0]), 0)
+        with self.assertRaisesRegex(ValueError, "TP layout"):
+            check_layout(moe, None, 1, 2, 4)
+        for attr,value in (("moe_ep_size", 2), ("layer_id", 1), ("num_local_experts", 3)):
+            with patch.object(moe, attr, value), self.assertRaises(ValueError):
+                native_gpu_layers(model, 4)
+        with self.assertRaises(ValueError):
+            native_gpu_layers(model, 2)
+        with self.assertRaisesRegex(ValueError, "unshuffled"):
+            check_layout(moe, None, 0, 2, 4)
+
     def test_shuffled_backend_rejected(self):
         gpu = type("UnquantizedFusedMoEMethod", (), {"use_flashinfer_trtllm_moe": True})()
         cfg = NS(method="BF16", kt_enable_dynamic_expert_update=False,

@@ -315,6 +315,9 @@ def service(config,folder,plan):
             if mcfg.get('rope_theta') is not None:
                 argv += ['--json-model-override-args', json.dumps({'rope_theta': mcfg['rope_theta']})]
     env=environment(folder,False,runtime,omp_threads=plan['actor'].get('omp_num_threads'))
+    env.pop('KTRL_NATIVE_GPU_EXPERTS', None)
+    if rollout.get('native_gpu_moe'):
+        env['KTRL_NATIVE_GPU_EXPERTS'] = str(rollout['expert_placement']['gpu']['count'])
     env['KTRL_EXCLUSIVE_CPU_PACKED'] = '1' if plan['actor']['exclusive_cpu_packed_weights'] else '0'
     save(folder/'launch.json',dict(argv=argv,environment=env_subset(env),name=name,port=port))
     with (folder/'server.log').open('x') as log:
@@ -542,7 +545,7 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
         require_formal_observer_level()
     from .resume import load_resume, contract, retire_old_full_checkpoints
     resume = load_resume(resume_from, plan) if resume_from else None
-    gpu_experts = plan["rollout"]["server_args"]["kt_num_gpu_experts"]
+    gpu_experts = plan["rollout"]["expert_placement"]["gpu"]["count"]
     if gpu_experts and (not resident_actor or resume or (plan["save_freq"] and plan["save_freq"] <= steps)):
         raise ValueError("GPU expert rollout requires resident, streamed updates without full checkpoints or resume")
     runtime = plan["runtime"]
@@ -755,7 +758,8 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                                     cpu_count = plan["rollout"]["expert_placement"]["cpu"]["count"]
                                     for rank in range(rollout_tp):
                                         proof = json.loads((out/f'service/published-v{actor_end}-rank{rank}.json').read_text())
-                                        if (proof["gpu_expert_layers"] != len(layers)
+                                        if (proof.get("native_gpu_moe", False) != plan["rollout"].get("native_gpu_moe", False)
+                                                or proof["gpu_expert_layers"] != len(layers)
                                                 or proof["gpu_experts_per_layer"] != gpu_experts
                                                 or proof["gpu_projections_verified"] != 3 * len(layers)
                                                 or proof["cpu_expert_layers"] != (len(layers) if cpu_count and rank == 0 else 0)):

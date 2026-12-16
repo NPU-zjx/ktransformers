@@ -119,12 +119,19 @@ def install():
         (root / f"parameters-{stage}-rank{dist.get_rank()}.json").write_text(json.dumps(records))
         return records
 
-    def kt_layers(runner):
+    from .gpu_projection import layer_id, native_gpu_layers
+    native_count = int(os.environ.get("KTRL_NATIVE_GPU_EXPERTS", 0))
+
+    def expert_layers(runner):
+        if native_count:
+            if getattr(runner.server_args, "kt_weight_path", None):
+                raise ValueError("Native GPU MoE cannot use a KT expert wrapper")
+            return native_gpu_layers(runner.model, native_count)
         return [(m, m.quant_method) for m in runner.model.modules()
                 if type(getattr(m, "quant_method", None)).__name__ == "KTEPWrapperMethod"]
 
     def gpu_budget(runner):
-        return int(getattr(runner.server_args, "kt_num_gpu_experts", 0) or 0)
+        return native_count or int(getattr(runner.server_args, "kt_num_gpu_experts", 0) or 0)
 
     original_load = ModelRunner.load_model
     model_inventory_state = {"expected_nonexpert_names": None}
@@ -152,7 +159,7 @@ def install():
         result = original_load(self, *args, **kwargs)
         if gpu_budget(self):
             from .gpu_projection import frequency_layout, validate_gpu_methods
-            methods = kt_layers(self)
+            methods = expert_layers(self)
             self._ktrl_layout = frequency_layout(self.server_args, methods, gpu_budget(self))
             validate_gpu_methods(methods, dist.get_rank(), dist.get_world_size(), gpu_budget(self),
                                  layout=self._ktrl_layout)
@@ -406,11 +413,11 @@ def install():
         raw_index = None
         streaming = False
         shm_desc = None
-        methods = kt_layers(self)
-        native_layers = {str(method.kt_config.layer_idx) for _, method in methods}
+        methods = expert_layers(self)
+        native_layers = {str(layer_id(module, method)) for module, method in methods}
         cpu_layers = {str(m.kt_config.layer_idx) for _, m in methods
-                      if not gpu_count or m.num_gpu_experts < m.gpu_experts_mask.numel()}
-        gpu_layers = sum(m.num_gpu_experts > 0 for _, m in methods) if gpu_count else 0
+                      if m is not None and (not gpu_count or m.num_gpu_experts < m.gpu_experts_mask.numel())}
+        gpu_layers = sum(m is None or m.num_gpu_experts > 0 for _, m in methods) if gpu_count else 0
         layout = self._ktrl_layout if gpu_count else None
 
         try:
@@ -426,8 +433,8 @@ def install():
                     f"Published CPU expert layers do not match the rollout model: "
                     f"missing={missing_layers}, extra={extra_layers}"
                 )
-            for _, method in methods:
-                lkey = str(method.kt_config.layer_idx)
+            for module, method in methods:
+                lkey = str(layer_id(module, method))
                 meta = idx_layers[lkey]
                 shapes = meta.get("shapes") if isinstance(meta, dict) else None
                 if streaming:
@@ -436,7 +443,7 @@ def install():
                     for proj_name in ("gate_proj", "up_proj", "down_proj"):
                         if proj_name not in shapes:
                             raise ValueError(f"Missing projection {proj_name} in expert layer {lkey}")
-                        if method.wrapper is not None:
+                        if method is not None and method.wrapper is not None:
                             w = method.wrapper
                             exp_shape = (
                                 [w.num_experts, w.hidden_size, w.moe_intermediate_size]
@@ -501,7 +508,7 @@ def install():
             torch.cuda.synchronize()
             NativeMoEWrapper.force_release_loader()
             for module, method in methods:
-                if str(method.kt_config.layer_idx) not in cpu_layers:
+                if method is None or str(layer_id(module, method)) not in cpu_layers:
                     continue
                 if method.wrapper is not None:
                     method.wrapper.cpu_infer.sync()
@@ -656,6 +663,7 @@ def install():
                 "nonexpert_tensor_count": len(loaded),
                 "nonexpert_bytes": nonexpert_bytes_loaded,
                 "frequency_layout": layout,
+                "native_gpu_moe": bool(native_count),
                 "expert_layers": len(methods) if gpu_count or rank == 0 else 0,
                 "cpu_expert_layers": len(stream_state["loaded_layers"]),
                 "gpu_experts_per_layer": gpu_count,
@@ -674,6 +682,7 @@ def install():
                     or ack.get("nonce") != pub_nonce
                     or ack.get("nonexpert_tensor_count") != len(loaded)
                     or ack.get("nonexpert_bytes") != nonexpert_bytes_loaded
+                    or ack.get("native_gpu_moe") != bool(native_count)
                     or ack.get("gpu_experts_per_layer") != gpu_count
                     or ack.get("frequency_layout") != layout
                     or ack.get("cpu_expert_layers") != (len(cpu_layers) if peer_rank == 0 else 0)
@@ -731,6 +740,7 @@ def install():
                 "cpu_expert_layers": len(stream_state["loaded_layers"]),
                 "gpu_expert_layers": gpu_layers,
                 "frequency_layout": layout,
+                "native_gpu_moe": bool(native_count),
                 "gpu_experts_per_layer": gpu_count,
                 "gpu_projections_verified": verified,
                 "gpu_expert_bytes": expert_bytes,

@@ -11,9 +11,30 @@ import torch.distributed as dist
 from .projection_stream import NAMES, PROTOCOL
 
 
+def layer_id(module, method):
+    """Native SGLang layers have no KT method or CPU owner."""
+    return module.layer_id if method is None else method.kt_config.layer_idx
+
+
+def native_gpu_layers(model, count):
+    """Bind the actual Qwen3 FusedMoE modules without replacing their methods."""
+    config = model.config
+    if (type(model).__name__ != "Qwen3MoeForCausalLM" or config.num_experts != count
+            or len(model.model.layers) != config.num_hidden_layers):
+        raise ValueError("Native rollout needs the complete Qwen3 MoE model")
+    result = []
+    for idx, block in enumerate(model.model.layers):
+        module = block.mlp.experts
+        if (module.layer_id != idx or module.num_experts != count
+                or module.num_local_experts != count or module.moe_ep_size != 1):
+            raise ValueError("Native rollout requires all experts in logical order and EP=1")
+        result.append((module, None))
+    return result
+
+
 def frequency_layout(args, methods, budget):
     """Ask KT for the expected IDs. Never infer them from the mean budget."""
-    if args.kt_expert_placement_strategy != "frequency":
+    if getattr(args, "kt_expert_placement_strategy", None) != "frequency":
         return None
     from kt_kernel import generate_gpu_experts_masks
     from ktrl.configs.placement import activation_counts
@@ -30,15 +51,26 @@ def frequency_layout(args, methods, budget):
 
 def check_layout(module, method, rank, world, count, shapes=None, expected_ids=None):
     """Only standard, unshuffled BF16 Qwen3 TP weights are supported by readback."""
-    cfg, gpu = method.kt_config, method.gpu_method
+    if method is None:
+        gpu = module.quant_method
+        if (expected_ids is not None or module.moe_tp_rank != rank or module.moe_tp_size != world
+                or module.num_local_experts != count or module.num_experts != count
+                or module.moe_ep_size != 1 or getattr(gpu, "load_up_proj_weight_first", False)):
+            raise ValueError("Unexpected native GPU TP layout")
+    else:
+        cfg, gpu = method.kt_config, method.gpu_method
+        if (cfg.method != "BF16" or cfg.kt_enable_dynamic_expert_update
+                or cfg.gpu_prefill_token_threshold or cfg.expert_lora_path):
+            raise ValueError("GPU expert publication needs static unshuffled BF16 KT weights")
     if (type(gpu).__name__ != "UnquantizedFusedMoEMethod"
-            or cfg.method != "BF16" or cfg.kt_enable_dynamic_expert_update
-            or cfg.gpu_prefill_token_threshold or cfg.expert_lora_path
             or torch.version.hip or os.environ.get("SGLANG_KT_BYPASS_GPU_MOE") == "1"
             or any(getattr(gpu, key, False) for key in (
                 "use_triton_kernels", "use_flashinfer_trtllm_moe", "use_flashinfer_cutlass"
             )) or getattr(method, "load_up_proj_weight_first", False)):
         raise ValueError("GPU expert publication needs static unshuffled BF16 KT weights")
+    if method is None:
+        _check_tensors(module, count, count, world, shapes)
+        return
     total = method.gpu_experts_mask.numel()
     if expected_ids is None and not 0 < count <= total:
         raise ValueError("Invalid GPU expert count")
@@ -61,6 +93,10 @@ def check_layout(module, method, rank, world, count, shapes=None, expected_ids=N
         if (wrapper is None or wrapper.num_experts != total or wrapper.method != "BF16"
                 or not torch.equal(wrapper.gpu_experts_mask, mask)):
             raise ValueError("Missing or inconsistent CPU expert owner")
+    _check_tensors(module, count, total, world, shapes)
+
+
+def _check_tensors(module, count, total, world, shapes):
     w13, w2 = module.w13_weight, module.w2_weight
     experts, hidden, shard = w2.shape
     if (experts != count or not hidden or not shard or w13.shape != (count, 2 * shard, hidden)
@@ -82,8 +118,9 @@ def validate_gpu_methods(methods, rank, world, count, index=None, layout=None):
     if not methods or (index is not None and index["transport"] != PROTOCOL):
         raise ValueError("Missing KT methods or projection stream")
     for module, method in methods:
-        layer = method.kt_config.layer_idx
-        if mapping is not None and not torch.equal(mapping[layer].cpu(), torch.arange(method.gpu_experts_mask.numel(), device="cpu")):
+        layer = layer_id(module, method)
+        total = module.num_experts if method is None else method.gpu_experts_mask.numel()
+        if mapping is not None and not torch.equal(mapping[layer].cpu(), torch.arange(total, device="cpu")):
             raise ValueError("EPLB remapping is unsupported for GPU expert publication")
         shapes = None if index is None else index["layers"][str(layer)]["shapes"]
         ids = layout["gpu_ids"][str(layer)] if layout is not None else None
@@ -183,8 +220,8 @@ def publish_gpu_projections(methods, index, receiver, group, *, load_gpu, load_c
     # synchronously before the next layer can overwrite either buffer.
     staging = {}
     with shared_slots(index, receiver, group, world) as mapping:
-        for module, method in sorted(methods, key=lambda pair: pair[1].kt_config.layer_idx):
-            layer = str(method.kt_config.layer_idx)
+        for module, method in sorted(methods, key=lambda pair: layer_id(*pair)):
+            layer = str(layer_id(module, method))
             shapes = index["layers"][layer]["shapes"]
             count = module.w2_weight.size(0)
             logical = range(count) if layout is None else layout["gpu_ids"][layer]

@@ -1,12 +1,14 @@
 """Resolve KT-SGLang server settings without importing its CUDA runtime."""
 
+from pathlib import Path
+
 from ktrl.configs.fields import fields, integer, path_from, require
 
 
 def plan_rollout(config, model, recipe_dir, placement):
     label = "actor_rollout_ref.rollout"
     fields(config, label, (
-        "name", "tp_size", "kt_method", "kt_weight_path", "kt_num_gpu_experts",
+        "name", "tp_size", "native_gpu_moe", "kt_method", "kt_weight_path", "kt_num_gpu_experts",
         "kt_expert_placement_strategy", "init_expert_location", "kt_cpuinfer", "kt_threadpool_count", "mem_fraction_static", "enable_prefix_cache", "disable_overlap_schedule",
     ))
     require(config.get("name", "sglang"), f"{label}.name", ("sglang",))
@@ -16,7 +18,7 @@ def plan_rollout(config, model, recipe_dir, placement):
     mem_fraction = config.get("mem_fraction_static", 0.35)
     if type(mem_fraction) not in (int, float) or not 0 < mem_fraction <= 1:
         raise ValueError(f"{label}.mem_fraction_static must be in (0, 1]")
-    for key in ("enable_prefix_cache", "disable_overlap_schedule"):
+    for key in ("enable_prefix_cache", "disable_overlap_schedule", "native_gpu_moe"):
         if type(config.get(key, False)) is not bool:
             raise ValueError(f"{label}.{key} must be boolean")
     args = {
@@ -36,6 +38,15 @@ def plan_rollout(config, model, recipe_dir, placement):
         "disable_cuda_graph": False,
         "mem_fraction_static": mem_fraction,
     }
+    native = config.get("native_gpu_moe", False)
+    if native:
+        if (model["architecture"] != "Qwen3MoeForCausalLM" or model["dtype"] != "bfloat16"
+                or placement["policy"] != "uniform" or placement["cpu"]["count"]
+                or placement["gpu"]["count"] != model["routed_experts_per_moe_layer"]
+                or weights.resolve() != Path(model["path"]).resolve()):
+            raise ValueError("native_gpu_moe requires all Qwen3 MoE BF16 experts on GPU from the model directory")
+        # Leave the KT backend unconfigured so SGLang selects its own fused MoE.
+        args = {k: v for k, v in args.items() if not k.startswith("kt_")}
     if placement["policy"] == "frequency":
         from ktrl.configs.placement import activation_counts
         path = path_from(config.get("init_expert_location"), f"{label}.init_expert_location", recipe_dir)
@@ -50,5 +61,6 @@ def plan_rollout(config, model, recipe_dir, placement):
         "native_entrypoint": "sglang.launch_server",
         "native_source": "third_party/sglang/python/sglang/launch_server.py",
         "server_args": args,
+        **({"native_gpu_moe": True} if native else {}),
         "expert_placement": placement,
     }
