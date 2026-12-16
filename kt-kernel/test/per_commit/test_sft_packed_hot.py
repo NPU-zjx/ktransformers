@@ -20,14 +20,17 @@ class FakeHub:
 
 
 @pytest.mark.parametrize("h,i", [(128, 96), (2048, 768), (1856, 288)])
-def test_packed_hot_expert_native_layout_and_gas(h, i):
+@pytest.mark.parametrize("mode", ["python", "native"])
+def test_packed_hot_expert_native_layout_and_gas(h, i, mode, monkeypatch):
+    monkeypatch.setenv("KT_PACKED_HOT_IMPL", mode)
+    torch.manual_seed(301)
     cpu = _make_cpu(1, 4)
     count = 4
     ids = torch.arange(count)
     moe = _make_moe(cpu, E=count, H=h, I=i, top_k=2, max_len=16, packed=True, p2l_map=ids, load=False)
     backend = SimpleNamespace(
         layer_idx=3, hidden_size=h, moe_intermediate_size=i, threadpool_count=1, num_experts=count,
-        is_packed_full_weight=True, _physical_to_logical_map_cpu=ids,
+        moe=moe, is_packed_full_weight=True, _physical_to_logical_map_cpu=ids,
     )
     stage = PackedExpertStage(FakeHub(), 2)
     names = ["gate", "up", "down"]
@@ -50,9 +53,14 @@ def test_packed_hot_expert_native_layout_and_gas(h, i):
         expected.append(torch.zeros_like(x))
 
     # CPU->GPU, GPU->CPU, GPU->GPU, GPU->inactive and a new window.
+    if mode == "native":
+        for invalid in ([1, 1], [-1], [2, 0], [4]):
+            with pytest.raises(ValueError):
+                moe.transform_selected_experts(weights[0].data_ptr(), grads[0].data_ptr(), "gate", invalid, False)
     cpu_window = set()
     for hot, active, accumulate in [([0, 1], {2}, False), ([1, 2], {0}, True),
-                                     ([3], {1}, False), ([], {2}, True), ([], set(), False)]:
+                                     ([3], {1}, False), ([], {2}, True), ([], set(), False),
+                                     ([0, 3], {2}, False), ([0, 3], {2}, True), ([], {0, 3}, False)]:
         stage.load(backend, hot)
         for row, x, ref, grad, name in zip(stage.buffers(), weights, expected, grads, names):
             if not accumulate:

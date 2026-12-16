@@ -129,8 +129,8 @@ def validate_packed_full_weight_storage(
     if hot:
         fixed = os.environ.get("KT_GPU_EXPERTS_TOPK")
         capacity = os.environ.get("KT_PACKED_GPU_EXPERTS_CAPACITY")
-        if not hub or not gpu or bool(fixed) == bool(capacity) or int(fixed or capacity) <= 0:
-            raise ValueError("Packed hot experts require SHM, GPU experts and exactly one positive top-k or capacity")
+        if not hub or not gpu or bool(fixed) == bool(capacity) or int(fixed or capacity) < (0 if fixed else 1):
+            raise ValueError("Packed hot experts require SHM, GPU experts and a nonnegative top-k or a positive capacity")
     if hub and not hot:
         raise ValueError("kt_full_weight_storage='packed' is not supported when KT_SHM_HUB=1")
     if gpu and not hot:

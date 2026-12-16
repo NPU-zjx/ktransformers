@@ -77,7 +77,7 @@ def plan_actor(config, placement):
         "stream_cpu_expert_publication", "reclaim_actor_packed_pages",
         "retire_actor_bf16_compute_copy", "bf16_restore_threads", "publication",
         "update_optimization", "precision", "activation_recompute",
-        "kt_full_weight_storage", "hot_experts_per_layer",
+        "kt_full_weight_storage", "hot_experts_per_layer", "hot_expert_control",
     ))
     strategy = require(config.get("strategy", "fsdp2"), f"{label}.strategy", ("fsdp2",))
     scope = require(config.get("training_scope", "full"), f"{label}.training_scope", ("full",))
@@ -133,7 +133,10 @@ def plan_actor(config, placement):
     hot = config.get("hot_experts_per_layer", 0)
     if hot != "auto":
         hot = integer(hot, f"{label}.hot_experts_per_layer", 0)
-    if hot:
+    control = _boolean(config.get("hot_expert_control", False), f"{label}.hot_expert_control")
+    if control and hot:
+        raise ValueError("hot_expert_control is only valid at zero hot experts")
+    if hot or control:
         if full_weight_storage != "packed" or not (gpu_recompute and cpu_recompute):
             raise ValueError("hot_experts_per_layer requires packed storage and both activation recomputes")
         if hot != "auto" and hot > placement["routed_experts_per_moe_layer"]:
@@ -208,6 +211,7 @@ def plan_actor(config, placement):
         },
         "update_optimization": update_opt,
         **({"hot_experts_per_layer": hot} if hot else {}),
+        **({"hot_expert_control": True} if control else {}),
         "reclaim_actor_packed_pages": reclaim_packed,
         "retire_actor_bf16_compute_copy": retire_bf16,
         "bf16_restore_threads": bf16_restore_threads if bf16_restore_threads is not None else kt_num_threads,

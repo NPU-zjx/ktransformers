@@ -119,6 +119,10 @@ actor_rollout_ref:
 
 单机多卡全量训练可选 `actor_rollout_ref.actor.hot_experts_per_layer`。省略或整数 `0` 关闭，正整数指定每层全卡合计的上限，`auto` 让 KT 按每层每个微批的全局路由负载和成本模型选择数量。固定档与自动档均要求 `kt_full_weight_storage: packed`、单线程池、双重算、训练侧 `kt_num_gpu_experts: 0`。推理常驻专家另配。
 
+诊断对照可在 Actor 设置 `hot_expert_control: true` 并保持 `hot_experts_per_layer: 0`，通过同一共享内存和调度路径运行纯 CPU 专家。默认关闭此对照。
+
+`KT_PACKED_HOT_IMPL` 默认为 `auto`，检测到 `transform_selected_experts` 时使用 KT 线程池并行转换选中的专家，旧扩展使用 Python。指定 `native` 要求新扩展，`python` 用于同一二进制下复核。此开关与热专家数量的 `auto` 独立。累积临时区仅保留一组入选专家的单个 BF16 投影。
+
 自动档为单层全部专家预留共享 CPU 暂存空间，按需转换入选专家。上游默认系数来自 5090，未单独建模串行解包、梯度合并和 PCIe 竞争。请先通过固定轨迹回放验证收益。启用 `KT_GPU_EXPERTS_TIMING_DIR` 时，rank 0 另记 `packed_load` 的路由数、分配表和权重转换耗时，以及 `packed_merge` 的梯度合并耗时。
 
 ## 证据与验收

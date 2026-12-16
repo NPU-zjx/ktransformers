@@ -5,7 +5,7 @@ import os
 
 def configure_hot_experts(actor):
     hot = actor.get("hot_experts_per_layer", 0)
-    if not hot:
+    if not hot and not actor.get("hot_expert_control", False):
         if os.environ.get("KT_PACKED_GPU_EXPERTS") == "1":
             raise ValueError("Enable packed hot experts explicitly with actor.hot_experts_per_layer")
         return

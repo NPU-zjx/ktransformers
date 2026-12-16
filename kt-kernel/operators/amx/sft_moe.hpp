@@ -3295,7 +3295,8 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
     }
   }
 
-  void transform_pool_buffer(const void* src_ptr, void* dst_ptr, int proj, bool pack) const {
+  void transform_pool_buffer(const void* src_ptr, void* dst_ptr, int proj, bool pack,
+                             const std::vector<int>* ids = nullptr, void* add_scratch = nullptr) const {
     if constexpr (!kSupportsDirectBf16Reload) {
       throw std::runtime_error("pack/unpack_pool_buffer requires GemmKernel224BF16");
     } else {
@@ -3316,16 +3317,46 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
       auto* row_base = const_cast<ggml_bf16_t*>(static_cast<const ggml_bf16_t*>(pack ? src_ptr : dst_ptr));
       auto* pool_base = const_cast<uint8_t*>(static_cast<const uint8_t*>(pool_ptr));
       const int nth = T::recommended_nth(n);
+      // A compact row buffer holds just the selected experts, in physical ID order.
+      // Validate before dispatch: duplicate writers would race in the worker pool.
+      if (ids) {
+        int previous = -1;
+        for (int id : *ids) {
+          if (id <= previous || id >= config_.expert_num || expert_map(p2l, id) != static_cast<size_t>(id))
+            throw std::invalid_argument("selected experts require sorted unique physical IDs and identity mapping");
+          previous = id;
+        }
+        if (ids->empty()) return;
+      }
+      if (add_scratch && (!pack || !ids || add_scratch == src_ptr || add_scratch == dst_ptr ||
+                          reinterpret_cast<uintptr_t>(add_scratch) % 64 != 0))
+        throw std::invalid_argument("gradient accumulation requires a separate aligned packed scratch buffer");
+      const int count = ids ? static_cast<int>(ids->size()) : config_.expert_num;
       config_.pool->get_subpool(tp_part_idx)->do_work_stealing_job(
-          nth * config_.expert_num, nullptr,
-          [&, n, k, nth, expert_bytes, p2l, row_base, pool_base, pack](int task_id) {
-            const int phys = task_id / nth;
+          nth * count, nullptr,
+          [=](int task_id) {
+            const int slot = task_id / nth;
+            const int phys = ids ? (*ids)[slot] : slot;
             const int ith = task_id % nth;
-            const size_t logical = expert_map(p2l, phys);
-            typename T::BufferB bb(n, k, pool_base + static_cast<size_t>(phys) * expert_bytes);
+            const size_t logical = ids ? slot : expert_map(p2l, phys);
+            auto* pool_exp = pool_base + static_cast<size_t>(phys) * expert_bytes;
+            auto* target = add_scratch ? static_cast<uint8_t*>(add_scratch) + slot * expert_bytes : pool_exp;
+            typename T::BufferB bb(n, k, target);
             ggml_bf16_t* row_exp = row_base + logical * static_cast<size_t>(n) * k;
             if (pack) {
               bb.from_mat_strided(row_exp, k, ith, nth);
+              if (add_scratch) {
+                // BufferB packs disjoint N blocks. Consume only this worker's completed slice.
+                const auto [begin, end] = T::split_range_n(n, ith, nth);
+                auto* dst = reinterpret_cast<ggml_bf16_t*>(pool_exp);
+                const auto* src = reinterpret_cast<const ggml_bf16_t*>(target);
+                for (size_t j = static_cast<size_t>(begin) * k; j < static_cast<size_t>(end) * k; j += 16) {
+                  const auto a = _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(dst + j))), 16);
+                  const auto b = _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(src + j))), 16);
+                  const auto sum = _mm512_add_ps(_mm512_castsi512_ps(a), _mm512_castsi512_ps(b));
+                  _mm256_storeu_si256((__m256i*)(dst + j), (__m256i)_mm512_cvtneps_pbh(sum));
+                }
+              }
             } else {
               bb.to_mat_strided(row_exp, k, ith, nth);
             }

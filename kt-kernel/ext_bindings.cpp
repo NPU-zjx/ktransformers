@@ -521,6 +521,15 @@ void bind_moe_sft_module(py::module_& moe_module, const char* name) {
           py::arg("gate_dst"), py::arg("up_dst"), py::arg("down_dst"), py::arg("full_intermediate_size") = -1,
           py::arg("intermediate_offset") = -1, py::arg("tp_part") = -1)
       .def(
+          "transform_selected_experts",
+          [](MoeClass& self, intptr_t src, intptr_t dst, const std::string& proj, const std::vector<int>& ids,
+             bool pack, intptr_t add_scratch) {
+            self.transform_selected_experts(reinterpret_cast<const void*>(src), reinterpret_cast<void*>(dst),
+                                            proj, ids, pack, reinterpret_cast<void*>(add_scratch));
+          },
+          py::call_guard<py::gil_scoped_release>(), py::arg("src"), py::arg("dst"), py::arg("proj"), py::arg("ids"),
+          py::arg("pack"), py::arg("add_scratch") = 0)
+      .def(
           "unpack_pool_buffer",
           [](MoeClass& self, intptr_t src_ptr, intptr_t dst_ptr, const std::string& proj, int tp_part) {
             self.unpack_pool_buffer((const void*)src_ptr, (void*)dst_ptr, proj, tp_part);

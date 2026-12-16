@@ -60,3 +60,30 @@ def test_actor_hot_expert_invalid(invalid):
     base = {"kt_full_weight_storage": "packed", "world_size": 8, "hot_experts_per_layer": 8}
     with pytest.raises(ValueError):
         plan_actor({**base, **invalid}, uniform_placement(128, 0))
+
+
+def test_zero_hot_control(monkeypatch):
+    import os
+
+    p = uniform_placement(128, 0)
+    base = dict(kt_full_weight_storage="packed", world_size=8, hot_experts_per_layer=0)
+    control = dict(base, hot_expert_control=True)
+    actor = plan_actor(control, p)
+    assert actor.pop("hot_expert_control") is True and actor == plan_actor(base, p)
+    for kw in (dict(hot_experts_per_layer=1), dict(hot_experts_per_layer="auto"),
+               dict(hot_expert_control=1), dict(world_size=1), dict(kt_full_weight_storage="legacy")):
+        with pytest.raises(ValueError):
+            plan_actor({**control, **kw}, p)
+
+    pytest.importorskip("kt_kernel")
+    from ktrl.workers.engine.fsdp.hot_experts import configure_hot_experts
+    from unittest.mock import patch
+    with patch.dict(os.environ, WORLD_SIZE="8", LOCAL_WORLD_SIZE="8"):
+        for key in list(os.environ):
+            if key.startswith(("KT_GPU_EXPERTS", "KT_PACKED_GPU_EXPERTS", "KT_SHM_HUB")):
+                del os.environ[key]
+        configure_hot_experts(plan_actor(base, p))
+        assert "KT_SHM_HUB" not in os.environ
+        configure_hot_experts(plan_actor(control, p))
+        assert os.environ["KT_GPU_EXPERTS_TOPK"] == "0"
+        assert os.environ["KT_SHM_HUB"] == os.environ["KT_PACKED_GPU_EXPERTS"] == "1"

@@ -63,7 +63,8 @@ class GpuOffload:
         self.stage = None
         if packed_hot_enabled():
             capacity = os.environ.get("KT_GPU_EXPERTS_TOPK") or os.environ["KT_PACKED_GPU_EXPERTS_CAPACITY"]
-            self.stage = PackedExpertStage(self.hub, int(capacity))
+            # A zero budget exercises the same SHM plan with no GPU writers.
+            self.stage = PackedExpertStage(self.hub, max(1, int(capacity)))
         self.model: CostModel | None = None  # built from the first layer's geometry
         self._supply: ExpertWeightSupply | None = None
         self._pending_dw: dict[int, list[tuple[int, ExpertWeights]]] = {}

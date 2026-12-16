@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 
@@ -47,6 +49,10 @@ class PackedExpertStage:
             raise ValueError("Packed expert staging needs a positive capacity")
         self.hub = hub
         self.capacity = capacity
+        self.mode = os.environ.get("KT_PACKED_HOT_IMPL", "auto")
+        if self.mode not in ("auto", "native", "python"):
+            raise ValueError("KT_PACKED_HOT_IMPL must be auto, native, or python")
+        self._scratch = None
         self.written = {}  # layer -> union of GPU writers in the optimizer window
 
     def buffers(self, backend=None):
@@ -74,11 +80,26 @@ class PackedExpertStage:
             pool = getattr(backend, ("grad_" if grad else "") + name + "_proj_buf")
             if pool is None or pool.ndim != 1 or pool.numel() != count * rows[0].numel():
                 raise ValueError("Packed pool missing or incompatible with staged projection")
-            yield pool.detach().view(count, -1), rows
+            if pool.dtype != torch.bfloat16 or pool.device.type != "cpu" or not pool.is_contiguous():
+                raise ValueError("Expected a contiguous CPU BF16 packed pool")
+            yield name, pool.detach().view(count, -1), rows
+
+    def _native(self, backend):
+        if self.mode == "python":
+            return None
+        fn = getattr(backend.moe, "transform_selected_experts", None)
+        if self.mode == "native" and fn is None:
+            raise RuntimeError("Native packed hot experts require a rebuilt kt-kernel extension")
+        return fn
 
     @torch.no_grad()
     def load(self, backend, experts):
-        for pool, rows in self._pairs(backend, experts, grad=False):
+        native = self._native(backend)
+        for name, pool, rows in self._pairs(backend, experts, grad=False):
+            if native is not None:
+                if experts:
+                    native(pool.data_ptr(), rows.data_ptr(), name, experts, False)
+                continue
             for slot, expert in enumerate(experts):
                 for packed, logical in _tiles(pool[expert], rows[slot]):
                     logical.copy_(packed)
@@ -93,9 +114,21 @@ class PackedExpertStage:
         # The native lazy clear tracks CPU writers only. A CPU writer in
         # the new window has already overwritten its whole slice.
         stale = set() if accumulate else previous - current - cpu_active
-        for pool, rows in self._pairs(backend, experts, grad=True):
+        native = self._native(backend)
+        for name, pool, rows in self._pairs(backend, experts, grad=True):
             for expert in stale:
                 pool[expert].zero_()
+            if native is not None:
+                if experts:
+                    # Reuse one local packed projection for accumulation, never alias dW or master weights.
+                    scratch = 0
+                    if accumulate:
+                        size = len(experts) * pool.size(1)
+                        if self._scratch is None or self._scratch.numel() < size:
+                            self._scratch = pool.new_empty(size)
+                        scratch = self._scratch.data_ptr()
+                    native(rows.data_ptr(), pool.data_ptr(), name, experts, True, scratch)
+                continue
             for slot, expert in enumerate(experts):
                 for packed, logical in _tiles(pool[expert], rows[slot]):
                     if accumulate:

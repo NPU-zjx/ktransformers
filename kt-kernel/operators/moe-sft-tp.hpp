@@ -2164,6 +2164,19 @@ class TP_MOE_SFT : public TP_MOE<T> {
     }
   }
 
+  // Single-pool packed training only. The caller owns the row buffer and optional
+  // accumulation workspace, both sized for ids.size() complete BF16 matrices.
+  void transform_selected_experts(const void* src, void* dst, const std::string& proj,
+                                  const std::vector<int>& ids, bool pack, void* add_scratch) {
+    if constexpr (!kSupportsPackedFullWeight) {
+      throw std::runtime_error("selected experts require AMXBF16_SFT_MOE");
+    } else {
+      if (tp_count != 1) throw std::invalid_argument("selected experts require one TP pool");
+      tps[0]->set_physical_to_logical_map(config.physical_to_logical_map);
+      tps[0]->transform_pool_buffer(src, dst, parse_proj_name(proj), pack, &ids, add_scratch);
+    }
+  }
+
   void unpack_pool_buffer(const void* src_ptr, void* dst_ptr, const std::string& proj, int tp_part = 0) {
     if constexpr (!kSupportsPackedFullWeight) throw std::runtime_error("unpack_pool_buffer requires AMXBF16_SFT_MOE");
     else {
