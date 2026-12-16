@@ -402,6 +402,26 @@ class FormalActorCallback(TrainerCallback):
                     from .hf_export import export_standalone_hf_bf16
                     if trainer.rollout_state_parking.parked:
                         trainer.rollout_state_parking.restore()
+                    if self.plan["actor"]["retire_actor_bf16_compute_copy"]:
+                        storage_mode = self.plan["actor"]["kt_config"].get("kt_full_weight_storage", "legacy")
+                        if storage_mode == "packed":
+                            expect_mode = "mmap_slab" if self.plan["actor"]["reclaim_actor_packed_pages"] else "legacy"
+                            restore_audit = self.plan["actor"].get("update_optimization", {}).get("compute_copy_audit_mode", "full")
+                            transition_packed_pool(
+                                model,
+                                trainer.optimizer,
+                                resume=True,
+                                expect_mode=expect_mode,
+                                threads=self.plan["actor"]["bf16_restore_threads"],
+                                audit_mode=restore_audit,
+                            )
+                        else:
+                            transition_bf16_compute(
+                                model,
+                                trainer.optimizer,
+                                resume=True,
+                                threads=self.plan["actor"]["bf16_restore_threads"],
+                            )
                     run_root = self.out.parent.parent
                     hf_out = run_root / f"hf_model_step{int(state.global_step)}"
                     val = export_standalone_hf_bf16(

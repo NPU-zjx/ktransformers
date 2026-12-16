@@ -131,6 +131,7 @@ def export_standalone_hf_bf16(
         dist.broadcast_object_list(obj, src=0)
         raw_dir = Path(obj[0])
 
+    failed = False
     try:
         save_bounded_model(model, raw_dir, wire_bf16=True, transport="disk")
         save_full_weight_checkpoint(wrappers, str(raw_dir))
@@ -211,6 +212,7 @@ def export_standalone_hf_bf16(
                         total_bytes += t.numel() * t.element_size()
             save_file(tensors, str(target_dir / shard_file), metadata={"format": "pt"})
             del tensors
+            (raw_dir / item["file"]).unlink(missing_ok=True)
 
         hf_index = {
             "metadata": {"total_size": total_bytes},
@@ -225,8 +227,11 @@ def export_standalone_hf_bf16(
             json.dumps(validation, indent=2) + "\n", encoding="utf-8"
         )
         return validation
+    except BaseException:
+        failed = True
+        raise
     finally:
-        if dist.is_initialized():
+        if not failed and dist.is_initialized():
             dist.barrier()
         if rank == 0 and raw_dir is not None and raw_dir.exists():
             shutil.rmtree(raw_dir, ignore_errors=True)
