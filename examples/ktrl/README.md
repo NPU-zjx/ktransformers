@@ -14,6 +14,18 @@ python3 -B -m ktrl run --config examples/ktrl/qwen36_35b_grpo.yaml --dry-run
 
 actor.ppo_mini_batch_size 默认等于 prompts_per_step，ppo_epochs 默认1。若8题×4答、mini=4、epochs=2，则每轮4次优化器更新，8rank下GAS应为2；若mini=8、epochs=2，则每轮2次更新，GAS仍为4。不要把GAS当作优化器更新次数。
 
+## 长时间驻留的多卡 Rollout
+
+多次发布权重会反复捕获 CUDA Graph。部分 SGLang 版本的 custom all-reduce 会持续注册图内地址，最终可能报 `Rank data buffer is overflowed`。长训时建议在已有的 `rollout` 下加入这一项。
+
+```yaml
+actor_rollout_ref:
+  rollout:
+    disable_custom_all_reduce: true
+```
+
+`true` 通过 SGLang 的 `--disable-custom-all-reduce` 切换到 NCCL，保留 CUDA Graph 和发布后的重新捕获。省略此项沿用原有行为，显式 `false` 要求服务端保持开关关闭。启动时核对 `server-info.json` 中的 `disable_custom_all_reduce` 和 `disable_cuda_graph`。切换通信实现可能影响耗时和数值舍入，做性能对照时请记录实际配置。
+
 ## Qwen3-30B-A3B 配方
 
 - HotpotQA 配方使用输入2560、输出1024、总上下文3584，8题×4答，minibatch4题，ppo_epochs1，TP8/FSDP2八rank，GAS2。

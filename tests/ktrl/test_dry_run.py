@@ -53,6 +53,30 @@ class DryRunTest(unittest.TestCase):
             cwd=ROOT, capture_output=True, text=True, check=False,
         )
 
+    def test_rollout_collective_keeps_cuda_graphs(self):
+        rollout = self.config["actor_rollout_ref"]["rollout"]
+        key = "disable_custom_all_reduce"
+        for value in (None, False, True):
+            with self.subTest(value=value):
+                if value is not None:
+                    rollout[key] = value
+                result = self.invoke("--dry-run")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = json.loads(result.stdout)["rollout"]["server_args"]
+                self.assertIs(args["disable_cuda_graph"], False)
+                if value is None:
+                    self.assertNotIn(key, args)
+                else:
+                    self.assertIs(args[key], value)
+
+    def test_rollout_collective_requires_boolean(self):
+        for value in ("false", 1, None):
+            with self.subTest(value=value):
+                self.config["actor_rollout_ref"]["rollout"]["disable_custom_all_reduce"] = value
+                result = self.invoke("--dry-run")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("rollout.disable_custom_all_reduce must be boolean", result.stderr)
+
     def test_verl_minibatch_epoch_plan_and_gas_validation(self):
         actor = self.config["actor_rollout_ref"]["actor"]
         actor.update(ppo_mini_batch_size=4, ppo_epochs=2)
