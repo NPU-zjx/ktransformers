@@ -24,7 +24,21 @@ actor_rollout_ref:
     disable_custom_all_reduce: true
 ```
 
-`true` 通过 SGLang 的 `--disable-custom-all-reduce` 切换到 NCCL，保留 CUDA Graph 和发布后的重新捕获。省略此项沿用原有行为，显式 `false` 要求服务端保持开关关闭。启动时核对 `server-info.json` 中的 `disable_custom_all_reduce` 和 `disable_cuda_graph`。切换通信实现可能影响耗时和数值舍入，做性能对照时请记录实际配置。
+`true` 通过 SGLang 的 `--disable-custom-all-reduce` 切换到 NCCL，保留 CUDA Graph，发布后默认重新捕获。省略此项沿用原有行为，显式 `false` 要求服务端保持开关关闭。启动时核对 `server-info.json` 中的 `disable_custom_all_reduce` 和 `disable_cuda_graph`。切换通信实现可能影响耗时和数值舍入，做性能对照时请记录实际配置。
+
+### 原生全 GPU 推理的 CUDA Graph 复用
+
+将以下配置合并到启用全部 GPU 专家的 Qwen3 MoE BF16 配方。默认关闭复用。仅在服务端启用 CUDA Graph 时使用。
+
+```yaml
+actor_rollout_ref:
+  rollout:
+    native_gpu_moe: true
+    reuse_cuda_graph: true
+    disable_custom_all_reduce: true  # 独立的通信选项，当前复测使用 NCCL
+```
+
+`reuse_cuda_graph: true` 由服务在睡眠唤醒和原地更新前后核对图、参数和缓冲区。地址或布局变化会阻断发布。完整检查点恢复仍重新捕获一次。通信后端单独配置。
 
 ## Qwen3-30B-A3B 配方
 

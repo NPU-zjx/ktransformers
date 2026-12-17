@@ -213,6 +213,10 @@ def install():
 
     original_replay = CudaGraphRunner.replay
     original_forward = ModelRunner.forward
+    from .graph_reuse import GraphGuard
+    guard = GraphGuard() if os.environ.get("KTRL_REUSE_CUDA_GRAPH") == "1" else None
+    if guard is not None and not native_count:
+        raise ValueError("CUDA graph reuse requires native GPU experts")
 
     def guarded_forward(self, *args, **kwargs):
         if version["failed"] or version["updating"] or version["cpu_retired"]:
@@ -220,6 +224,8 @@ def install():
                 f"Rollout blocked during/after publication state: "
                 f"failed={version['failed']}, updating={version['updating']}, cpu_retired={version['cpu_retired']}"
             )
+        if guard is not None:
+            guard.observe(self)
         return original_forward(self, *args, **kwargs)
 
     ModelRunner.forward = guarded_forward
@@ -420,7 +426,10 @@ def install():
         gpu_layers = sum(m is None or m.num_gpu_experts > 0 for _, m in methods) if gpu_count else 0
         layout = self._ktrl_layout if gpu_count else None
 
+        reuse = guard is not None and not recapture_cuda_graph
         try:
+            if reuse:
+                guard.verify(self)
             raw_index = json.loads((path / "kt_full_experts.index.json").read_text(encoding="utf-8"))
             streaming = raw_index.get("transport") == "ktrl-bf16-projection-stream-v1"
 
@@ -700,19 +709,30 @@ def install():
             if load_acks[0]["expert_layers"] != len(methods):
                 raise RuntimeError(f"Rank 0 expert layer coverage mismatch in load_ack: {load_acks[0]}")
 
-            # D2 FIX: Keep cpu_retired=True, failed=True, updating=True until ATOMIC_READY;
-            # allow only the internal init_device_graphs() capture pass inside LogitsProcessor.
+            # Keep the service blocked until every rank has confirmed the graph mode.
             graph_start = time.monotonic()
-            with publication_span("graph_recapture", version=step):
-                if _fault_matches("graph_recapture_fail", rank):
-                    raise RuntimeError("Injected CUDA graph capture failure")
-                version["capturing_graphs"] = True
-                try:
-                    self.init_device_graphs()
-                    torch.cuda.synchronize()
-                finally:
-                    version["capturing_graphs"] = False
-            graph_capture_seconds = time.monotonic() - graph_start
+            checked_tensors = 0
+            graph_error = None
+            with publication_span("graph_reuse" if reuse else "graph_recapture", version=step):
+                if reuse:
+                    try:
+                        torch.cuda.synchronize()
+                        checked_tensors = guard.verify(self)
+                    except Exception as exc:
+                        graph_error = str(exc)
+                else:
+                    if _fault_matches("graph_recapture_fail", rank):
+                        raise RuntimeError("Injected CUDA graph capture failure")
+                    version["capturing_graphs"] = True
+                    try:
+                        self.init_device_graphs()
+                        torch.cuda.synchronize()
+                        if guard is not None:
+                            guard.baseline = None
+                            guard.observe(self)
+                    finally:
+                        version["capturing_graphs"] = False
+            graph_seconds = time.monotonic() - graph_start
 
             # Explicit cross-rank GRAPH ACK (all_gather_object) + final monitored_barrier
             local_graph_ack = {
@@ -720,7 +740,9 @@ def install():
                 "rank": rank,
                 "version_id": step,
                 "nonce": pub_nonce,
-                "graph_recaptured": True,
+                "graph_recaptured": not reuse,
+                "graph_reused": reuse,
+                "graph_error": graph_error,
             }
             graph_acks = [None] * world_size
             dist.all_gather_object(graph_acks, local_graph_ack, group=publication_group)
@@ -728,7 +750,9 @@ def install():
                 if (
                     not isinstance(ack, dict)
                     or not ack.get("ok")
-                    or not ack.get("graph_recaptured")
+                    or ack.get("graph_error") is not None
+                    or ack.get("graph_recaptured") is not (not reuse)
+                    or ack.get("graph_reused") is not reuse
                     or ack.get("rank") != peer_rank
                     or ack.get("version_id") != step
                     or ack.get("nonce") != pub_nonce
@@ -757,7 +781,9 @@ def install():
                 "nonexpert_tensor_count": len(loaded),
                 "nonexpert_bytes": nonexpert_bytes_loaded,
                 "nonexpert_tensors": loaded,
-                "graph_recaptured": True,
+                "graph_recaptured": not reuse,
+                "graph_reused": reuse,
+                "graph_tensors_checked": checked_tensors,
                 "policy_version": label,
                 "actor_step": step,
                 "publication_mode": pub_mode,
@@ -766,7 +792,8 @@ def install():
                 "inventory_digest": inventory_digest,
                 "publication_rendezvous_backend": "gloo",
                 "expert_load_seconds": expert_load_seconds,
-                "graph_capture_seconds": graph_capture_seconds,
+                "graph_capture_seconds": 0.0 if reuse else graph_seconds,
+                "graph_verify_seconds": graph_seconds if reuse else 0.0,
                 "manifest_sha256": manifest_sha,
             }
             for filename in (f"published-rank{rank}.json", f"published-{label}-rank{rank}.json"):

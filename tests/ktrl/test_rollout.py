@@ -82,3 +82,61 @@ class RolloutEvidenceTest(unittest.TestCase):
         response["meta_info"].update(id="r1", completion_tokens=1)
         with self.assertRaisesRegex(ValueError, "count"):
             validate_response(payload, response)
+
+
+class PublicationReceiptTest(unittest.TestCase):
+    def setUp(self):
+        from ktrl.trainer.online_native import wait_publication_receipts
+
+        self.wait = wait_publication_receipts
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.checkpoint = self.root / "checkpoint-4"
+        self.paths = [self.root / f"published-v4-rank{i}.json" for i in range(8)]
+        self.proofs = [dict(rank=i, version=str(self.checkpoint), actor_step=4, manifest_sha256="abc")
+                       for i in range(8)]
+        for path, proof in zip(self.paths, self.proofs):
+            path.write_text(json.dumps(proof))
+
+    def read(self, timeout=1.0):
+        return self.wait(self.root, 4, 8, self.checkpoint, "abc", timeout=timeout)
+
+    def test_ready_receipts_need_no_wait(self):
+        self.assertEqual(self.read(timeout=0), self.proofs)
+
+    def test_late_nonzero_rank_atomic_rename(self):
+        from unittest.mock import patch
+
+        path = self.paths[1]
+        pending = path.rename(self.root / "pending")
+        with patch("ktrl.trainer.online_native.time.sleep", side_effect=lambda _: pending.rename(path)) as sleep:
+            self.assertEqual(self.read(), self.proofs)
+            sleep.assert_called_once()
+
+    def test_timeout_names_missing_rank_and_version(self):
+        self.paths[7].rename(self.root / "published-v3-rank7.json")
+        with self.assertRaisesRegex(TimeoutError, "published-v4-rank7"):
+            self.read(timeout=0)
+
+    def test_missing_ranks_share_one_deadline(self):
+        from unittest.mock import patch
+
+        pending = self.paths[1].rename(self.root / "pending")
+        self.paths[2].unlink()
+        with patch("ktrl.trainer.online_native.time.monotonic", side_effect=[10, 10.5, 11.1]), \
+             patch("ktrl.trainer.online_native.time.sleep", side_effect=lambda _: pending.rename(self.paths[1])):
+            with self.assertRaisesRegex(TimeoutError, "rank2"):
+                self.read()
+
+    def test_malformed_receipt_fails_immediately(self):
+        self.paths[1].write_bytes(b"{")
+        with self.assertRaises(json.JSONDecodeError):
+            self.read(timeout=0)
+
+    def test_wrong_identity_is_never_retried(self):
+        for field in self.proofs[1]:
+            with self.subTest(field=field):
+                self.paths[1].write_text(json.dumps(dict(self.proofs[1], **{field: "wrong"})))
+                with self.assertRaisesRegex(RuntimeError, field):
+                    self.read(timeout=0)

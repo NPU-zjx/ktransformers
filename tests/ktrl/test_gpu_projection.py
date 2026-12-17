@@ -209,6 +209,12 @@ class GpuExpertTests(unittest.TestCase):
             self.assertNotIn("native_gpu_moe", plan(4, native_gpu_moe=False))
             direct = plan(4, native_gpu_moe=True)
             self.assertTrue(direct["native_gpu_moe"])
+            self.assertFalse(direct.get("reuse_cuda_graph", False))
+            with self.assertRaisesRegex(ValueError, "reuse_cuda_graph"):
+                plan(4, reuse_cuda_graph=True)
+            reuse = plan(4, native_gpu_moe=True, reuse_cuda_graph=True)
+            self.assertTrue(reuse["reuse_cuda_graph"])
+            self.assertNotIn("reuse_cuda_graph", reuse["server_args"])
             self.assertEqual(direct["expert_placement"]["gpu"]["count"], 4)
             self.assertFalse(any(k.startswith("kt_") for k in direct["server_args"]))
             for count in (0, 2):

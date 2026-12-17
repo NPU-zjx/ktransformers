@@ -137,6 +137,30 @@ def resident_worker(out, args, allowed, *, runtime=None, omp_threads=None):
         save(out/'exit.json', dict(exit_code=proc.returncode))
 
 
+def wait_publication_receipts(service, version, world, checkpoint, manifest_sha, *, timeout=10.0):
+    """Allow all TP ranks to finish their atomic receipt renames after RPC success."""
+    deadline = time.monotonic() + timeout
+    receipts = []
+    for rank in range(world):
+        path = service / f"published-v{version}-rank{rank}.json"
+        while True:
+            try:
+                proof = json.loads(path.read_bytes())
+                break
+            except FileNotFoundError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Missing publication receipt {path}") from exc
+                time.sleep(min(remaining, 0.01))
+        expected = {"rank": rank, "version": str(checkpoint),
+                    "actor_step": version, "manifest_sha256": manifest_sha}
+        for key, value in expected.items():
+            if proof.get(key) != value:
+                raise RuntimeError(f"Invalid {key} in publication receipt {path}")
+        receipts.append(proof)
+    return receipts
+
+
 def wait_actor_round(proc, proof, timeout=7200):
     deadline = time.monotonic() + timeout
     while not proof.is_file():
@@ -315,6 +339,7 @@ def service(config,folder,plan):
             if mcfg.get('rope_theta') is not None:
                 argv += ['--json-model-override-args', json.dumps({'rope_theta': mcfg['rope_theta']})]
     env=environment(folder,False,runtime,omp_threads=plan['actor'].get('omp_num_threads'))
+    env['KTRL_REUSE_CUDA_GRAPH'] = '1' if rollout.get('reuse_cuda_graph') else '0'
     env.pop('KTRL_NATIVE_GPU_EXPERTS', None)
     if rollout.get('native_gpu_moe'):
         env['KTRL_NATIVE_GPU_EXPERTS'] = str(rollout['expert_placement']['gpu']['count'])
@@ -627,9 +652,10 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                         if not result.get("success"):
                             raise RuntimeError(f"Resume publication failed: {result}")
                         version = resume["optimizer_steps"]
-                        for rank in range(rollout_tp):
-                            published = json.loads((out/f"service/published-v{version}-rank{rank}.json").read_text())
-                            assert published["actor_step"] == version and published["version"] == str(checkpoint)
+                        wait_publication_receipts(
+                            out / "service", version, rollout_tp, checkpoint,
+                            sha256(checkpoint / "publication-manifest.json"),
+                        )
                         control_probe(client,out/"service",probe_prompt,f"v{version}",inputs["seed"])
                         save(out/"resumed.json",resume)
                     for batch_index in range(resume["batches_consumed"] if resume else 0, steps):
@@ -746,21 +772,26 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                             with phase(current,'resume_publish'):
                                 save(current/'resume.json',client.call('/resume_memory_occupation',{},timeout=180))
                                 drain_rollout(client,current,'before-publication')
-                                request=dict(model_path=str(checkpoint),load_format='safetensors',flush_cache=True,recapture_cuda_graph=True)
+                                reuse_graph = plan["rollout"].get("reuse_cuda_graph", False)
+                                request=dict(model_path=str(checkpoint),load_format='safetensors',
+                                             flush_cache=True,recapture_cuda_graph=not reuse_graph)
                                 save(current/'publication-request.json',dict(**request,expected_version_id=actor_end,expected_manifest_sha256=manifest_sha))
                                 result=client.call('/update_weights_from_disk',request,timeout=1800)
-                                save(current/'publication.json',result);assert result.get('success'),result
-                                for rank in range(rollout_tp):
-                                    published=json.loads((out/f'service/published-v{actor_end}-rank{rank}.json').read_text())
-                                    assert published['version']==str(checkpoint) and published['actor_step']==actor_end
-                                    assert published['manifest_sha256']==manifest_sha
+                                save(current/'publication.json', result)
+                                if not result.get("success"):
+                                    raise RuntimeError(f"Rollout publication failed: {result}")
+                                receipts = wait_publication_receipts(
+                                    out / "service", actor_end, rollout_tp, checkpoint, manifest_sha,
+                                )
+                                if reuse_graph and not all(r.get("graph_reused") is True and
+                                                           r.get("graph_recaptured") is False for r in receipts):
+                                    raise RuntimeError("Missing CUDA graph reuse proof from rollout ranks")
                                 layers = json.loads((checkpoint/'kt_full_experts.index.json').read_text())["layers"]
                                 if plan["rollout"]["expert_placement"]["policy"] == "frequency":
                                     verify_frequency_publication(out / "service", actor_end, layers, plan)
                                 elif gpu_experts:
                                     cpu_count = plan["rollout"]["expert_placement"]["cpu"]["count"]
-                                    for rank in range(rollout_tp):
-                                        proof = json.loads((out/f'service/published-v{actor_end}-rank{rank}.json').read_text())
+                                    for rank, proof in enumerate(receipts):
                                         if (proof.get("native_gpu_moe", False) != plan["rollout"].get("native_gpu_moe", False)
                                                 or proof["gpu_expert_layers"] != len(layers)
                                                 or proof["gpu_experts_per_layer"] != gpu_experts
@@ -780,7 +811,7 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                                         verified=json.loads((out/f'service/cpu-verified-v{actor_end}-layer{layer}.json').read_text())
                                         assert verified['packed_native_forward_relative_l2']<=.06
                                 else:
-                                    r0_pub = json.loads((out/f'service/published-v{actor_end}-rank0.json').read_text())
+                                    r0_pub = receipts[0]
                                     assert r0_pub['cpu_expert_layers'] == len(layers)
                                     assert r0_pub['expert_gpu_staging_bytes'] == 0
                                 if not disable_cp:
