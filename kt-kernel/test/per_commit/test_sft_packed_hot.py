@@ -19,6 +19,38 @@ class FakeHub:
         return self._tensors[name]
 
 
+def test_recompute_joins_repack_before_native_unpack(monkeypatch):
+    monkeypatch.setenv("KT_PACKED_HOT_IMPL", "native")
+    events = []
+
+    def unpack(src, dst, name, experts, pack):
+        assert not pack
+        events.append(name)
+
+    backend = SimpleNamespace(
+        layer_idx=43, hidden_size=32, moe_intermediate_size=32, threadpool_count=1, num_experts=2,
+        moe=SimpleNamespace(transform_selected_experts=unpack), is_packed_full_weight=True,
+        _physical_to_logical_map_cpu=torch.arange(2),
+        _wait_for_pending_backward_repack=lambda: events.append("joined"),
+    )
+    for name in ("gate", "up", "down"):
+        setattr(backend, name + "_proj_buf", torch.empty(2 * 32 * 32, dtype=torch.bfloat16))
+    stage = PackedExpertStage(FakeHub(), 2)
+    stage.load(backend, [])
+    assert events == []
+    stage.load(backend, [1])
+    assert events == ["joined", "gate", "up", "down"]
+
+    def failed_repack():
+        raise RuntimeError("repack failed")
+
+    events.clear()
+    backend._wait_for_pending_backward_repack = failed_repack
+    with pytest.raises(RuntimeError, match="repack failed"):
+        stage.load(backend, [0])
+    assert events == []
+
+
 @pytest.mark.parametrize("h,i", [(128, 96), (2048, 768), (1856, 288)])
 @pytest.mark.parametrize("mode", ["python", "native"])
 def test_packed_hot_expert_native_layout_and_gas(h, i, mode, monkeypatch):
@@ -31,6 +63,7 @@ def test_packed_hot_expert_native_layout_and_gas(h, i, mode, monkeypatch):
     backend = SimpleNamespace(
         layer_idx=3, hidden_size=h, moe_intermediate_size=i, threadpool_count=1, num_experts=count,
         moe=moe, is_packed_full_weight=True, _physical_to_logical_map_cpu=ids,
+        _wait_for_pending_backward_repack=lambda: None,
     )
     stage = PackedExpertStage(FakeHub(), 2)
     names = ["gate", "up", "down"]

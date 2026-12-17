@@ -95,6 +95,10 @@ class PackedExpertStage:
     @torch.no_grad()
     def load(self, backend, experts):
         native = self._native(backend)
+        if native is not None and experts:
+            # Recompute stages hot weights before submit_forward() reaches its wait.
+            # Native unpack and the previous layer's async repack share one CPUInfer pool.
+            backend._wait_for_pending_backward_repack()
         for name, pool, rows in self._pairs(backend, experts, grad=False):
             if native is not None:
                 if experts:
