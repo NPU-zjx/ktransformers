@@ -617,7 +617,12 @@ def install():
                 stream_state["receiver"] = ProjectionReceiver(raw_index)
             with publication_span("expert_load_total", version=step):
                 verified = expert_bytes = 0
-                if gpu_count:
+                if native_count and not streaming:
+                    from .gpu_projection import publish_native_checkpoint
+                    verified, expert_bytes = publish_native_checkpoint(
+                        methods, index, rank, world_size, self.model.load_weights,
+                    )
+                elif gpu_count:
                     from .gpu_projection import publish_gpu_projections
                     verified, expert_bytes = publish_gpu_projections(
                         methods, raw_index, stream_state["receiver"], publication_group,

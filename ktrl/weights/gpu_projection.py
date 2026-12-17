@@ -115,7 +115,10 @@ def validate_gpu_methods(methods, rank, world, count, index=None, layout=None):
     from sglang.srt.eplb.expert_location_dispatch import get_global_expert_location_metadata
     metadata = get_global_expert_location_metadata()
     mapping = getattr(metadata, "physical_to_logical_map_cpu", None)
-    if not methods or (index is not None and index["transport"] != PROTOCOL):
+    native_disk = (index is not None and "transport" not in index
+                   and index.get("format") == "kt_full_experts" and index.get("dtype") == "BF16"
+                   and all(method is None for _, method in methods))
+    if not methods or (index is not None and index.get("transport") != PROTOCOL and not native_disk):
         raise ValueError("Missing KT methods or projection stream")
     for module, method in methods:
         layer = layer_id(module, method)
@@ -207,6 +210,37 @@ def _load_cpu(wrapper, load_cpu, tensors, count, receiver, output, state):
         hashes = {name: digest(tensor) for name, tensor in tensors.items()}
         state["amx_layer_digests"][layer] = _hash_amx_or_stream_bytes(wrapper.moe, hashes)
     state["loaded_layers"].add(layer)
+
+
+@torch.no_grad()
+def publish_native_checkpoint(methods, checkpoint, rank, world, load_gpu):
+    """Publish a full disk checkpoint to native GPU experts, checking every TP shard."""
+    from safetensors import safe_open
+
+    checked = nbytes = 0
+    for module, method in methods:
+        if method is not None:
+            raise ValueError("Disk publication requires native GPU experts")
+        layer = str(layer_id(module, method))
+        meta = checkpoint.index["layers"][layer]
+        path = checkpoint.path / meta["file"]
+        if path.parent != checkpoint.path or path.stat().st_size != meta["size_bytes"]:
+            raise ValueError("Invalid native expert checkpoint file")
+        with safe_open(path, framework="pt", device="cpu") as weights:
+            for projection, name in enumerate(NAMES):
+                key = name + "_proj"
+                source = weights.get_tensor(key)
+                if (source.dtype != torch.bfloat16 or list(source.shape) != meta["shapes"][key]
+                        or len(source) != module.w2_weight.size(0)):
+                    raise ValueError(f"Invalid expert tensor for layer {layer}, {key}")
+                load_gpu((f"model.layers.{layer}.mlp.experts.{i}.{key}.weight", source[i])
+                         for i in range(len(source)))
+                target, shard = tp_views(module, source, projection, rank, world)
+                if not torch.equal(target.cpu().view(torch.int16), shard.view(torch.int16)):
+                    raise RuntimeError(f"GPU checkpoint mismatch at rank {rank}, layer {layer}, {key}")
+                checked += 1
+                nbytes += shard.numel() * shard.element_size()
+    return checked, nbytes
 
 
 @torch.no_grad()

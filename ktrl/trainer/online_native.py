@@ -546,8 +546,11 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
     from .resume import load_resume, contract, retire_old_full_checkpoints
     resume = load_resume(resume_from, plan) if resume_from else None
     gpu_experts = plan["rollout"]["expert_placement"]["gpu"]["count"]
-    if gpu_experts and (not resident_actor or resume or (plan["save_freq"] and plan["save_freq"] <= steps)):
-        raise ValueError("GPU expert rollout requires resident, streamed updates without full checkpoints or resume")
+    if gpu_experts and not resident_actor:
+        raise ValueError("GPU expert rollout requires a resident Actor")
+    if (gpu_experts and not plan["rollout"].get("native_gpu_moe")
+            and (resume or (plan["save_freq"] and plan["save_freq"] <= steps))):
+        raise ValueError("KT GPU expert rollout requires streamed updates without full checkpoints or resume")
     runtime = plan["runtime"]
     devices = runtime["cuda_visible_devices"]
     actor_world = plan["actor"]["world_size"]
