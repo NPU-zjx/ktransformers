@@ -111,6 +111,20 @@ class DryRunTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("finite and positive", result.stderr)
 
+    def test_logprob_requirements_and_sequence_is(self):
+        group = self.config["actor_rollout_ref"]["rollout"]
+        group["calculate_log_probs"] = False
+        result = self.invoke("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(json.loads(result.stdout)["rollout"]["calculate_log_probs"])
+        self.config["algorithm"]["rollout_correction"] = dict(
+            rollout_is="sequence", rollout_rs="token_k1", rollout_rs_threshold=2.0)
+        self.assertIn("require calculate_log_probs", self.invoke("--dry-run").stderr)
+        group["calculate_log_probs"] = True
+        result = self.invoke("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["rollout_correction"]["rollout_rs"], "token_k1")
+
     def test_rollout_bypass_configuration(self):
         self.config["algorithm"]["rollout_correction"] = {"bypass_mode": True}
         result = self.invoke("--dry-run")

@@ -324,13 +324,19 @@ def load_plan(config_path, *, steps=None, profiling=None):
     )
     estimator = require(algorithm.get("adv_estimator", "grpo"), "algorithm.adv_estimator", ("grpo",))
     correction = fields(algorithm.get("rollout_correction", {}), "algorithm.rollout_correction",
-                        ("bypass_mode", "rollout_is", "rollout_is_threshold"))
-    rollout_is = require(correction.get("rollout_is"), "algorithm.rollout_correction.rollout_is", (None, "token"))
+                        ("bypass_mode", "rollout_is", "rollout_is_threshold", "rollout_rs", "rollout_rs_threshold"))
+    rollout_is = require(correction.get("rollout_is"), "algorithm.rollout_correction.rollout_is", (None, "token", "sequence"))
     bypass = correction.get("bypass_mode", False)
     if type(bypass) is not bool:
         raise ValueError("algorithm.rollout_correction.bypass_mode must be true or false")
     if bypass and rollout_is is not None:
         raise ValueError("PPO-clip bypass_mode already uses the rollout ratio; disable rollout_is")
+    from ktrl.trainer.rollout_correction import rejection_rules
+    rejection = {}
+    if rejection_rules(correction.get("rollout_rs"), correction.get("rollout_rs_threshold")):
+        if bypass:
+            raise ValueError("rollout_rs requires Actor recomputation")
+        rejection = {k: correction[k] for k in ("rollout_rs", "rollout_rs_threshold")}
     threshold = correction.get("rollout_is_threshold", 2.0)
     if type(threshold) not in (int, float) or not 0 < threshold < float("inf"):
         raise ValueError("rollout_is_threshold must be finite and positive")
@@ -385,6 +391,8 @@ def load_plan(config_path, *, steps=None, profiling=None):
     )
     rollout_extra = {k: raw_rollout.pop(k) for k in rollout_k4_keys if k in raw_rollout}
     rollout = plan_rollout(raw_rollout, model, path.parent, rollout_placement)
+    if not rollout["calculate_log_probs"] and (bypass or rollout_is is not None or rejection):
+        raise ValueError("bypass_mode, rollout_is and rollout_rs require calculate_log_probs=true")
     sargs = rollout["server_args"]
     if "disable_radix_cache" in rollout_extra:
         val = rollout_extra["disable_radix_cache"]
@@ -501,7 +509,7 @@ def load_plan(config_path, *, steps=None, profiling=None):
         "algorithm_params": algorithm_params,
         "multiturn": multiturn,
         "reward": plan_reward(cfg.get("reward", {}), path.parent),
-        "rollout_correction": {"bypass_mode": bypass, "rollout_is": rollout_is, "rollout_is_threshold": threshold},
+        "rollout_correction": {"bypass_mode": bypass, "rollout_is": rollout_is, "rollout_is_threshold": threshold, **rejection},
         "runtime": runtime,
         "model": model,
         "expert_placement": (placement if placement == rollout_placement else

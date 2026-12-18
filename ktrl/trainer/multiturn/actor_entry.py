@@ -29,7 +29,8 @@ from kt_kernel.sft import get_kt_named_trainable_params, get_kt_rank_local_param
 
 from ktrl.configs.recipe import architecture_spec, load_plan
 from ktrl.trainer.cpu_thread_scope import cpu_intraop_threads
-from ktrl.trainer.grpo import policy_loss_sum, select_old_logp, token_tis_weights
+from ktrl.trainer.grpo import policy_loss_sum
+from ktrl.trainer.rollout_correction import freeze_response, loss_terms, rejection_plan
 from ktrl.trainer.master_adamw import MasterAdamW
 from ktrl.trainer.multiturn.chunked_logprob import compute_chunked_response_logprobs
 from ktrl.trainer.multiturn.observer import (
@@ -610,17 +611,16 @@ class MultiturnGRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
                 uid = row["uid"]
                 n = len(row["response"])
                 ids = torch.tensor([row["prompt"] + row["response"]], device=torch.cuda.current_device(), dtype=torch.long)
-                actor_old = self._compute_logp(model, ids, n).detach()
-                old = select_old_logp(
-                    bypass_mode=self.rollout_correction["bypass_mode"],
-                    rollout_logp=torch.tensor(row.get("rollout_logprobs", []), device=ids.device, dtype=torch.float32),
-                    targets=ids[0, -n:],
-                    recompute=lambda: actor_old,
-                )
-                torch.save(old.cpu(), folder / f"{uid}.pt")
-                del ids, actor_old, old
+                def recompute():
+                    return self._compute_logp(model, ids, n)
+                old = freeze_response(row, ids[0, -n:], recompute, self.rollout_correction, self.evidence.event)
+                torch.save(old, folder / f"{uid}.pt")
         model.train()
         dist.barrier()
+        self.rs_counts, self.rs_masks = rejection_plan(self.train_dataset, folder, self.rollout_correction)
+        if self.rs_counts:
+            self.evidence.event("rollout_rejection", kept_tokens=sum(int(m.sum()) for m in self.rs_masks.values()),
+                                input_tokens=self.train_dataset.valid_tokens)
         for row in self.train_dataset.rows:
             path = folder / f"{row['uid']}.pt"
             self.old_hashes[row["uid"]] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -635,6 +635,8 @@ class MultiturnGRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
         n = int(inputs["response_length"])
         mask = inputs["response_mask"].to(ids.device)
         old_path = self.evidence.out / "old_logp" / f"{uid}.pt"
+        if hashlib.sha256(old_path.read_bytes()).hexdigest() != self.old_hashes[uid]:
+            raise RuntimeError("Frozen old logp changed during PPO updates")
         old = torch.load(old_path, weights_only=True).to(ids.device).detach()
         current = self._compute_logp(model, ids, n)
         assert torch.isfinite(current).all()
@@ -644,11 +646,7 @@ class MultiturnGRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
         clip_high = float(algo["clip_ratio_high"])
         dual_clip = float(algo["clip_ratio_c"])
 
-        weights = None
-        if self.rollout_correction["rollout_is"] == "token":
-            sampling = inputs["rollout_logprobs"].to(ids.device)
-            weights = token_tis_weights(old, sampling, self.rollout_correction["rollout_is_threshold"])
-
+        weights, mask, denom = loss_terms(self, inputs, old, mask)
         numerator = policy_loss_sum(
             current,
             old,
@@ -659,7 +657,7 @@ class MultiturnGRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
             dual_clip=dual_clip,
             rollout_is_weights=weights,
         )
-        loss = numerator * dist.get_world_size() * self.current_gradient_accumulation_steps / inputs["loss_tokens"]
+        loss = numerator * dist.get_world_size() * self.current_gradient_accumulation_steps / denom
         self.seen.append(uid)
         self.step_seen.append(uid)
         masked_count = int(mask.sum().item())

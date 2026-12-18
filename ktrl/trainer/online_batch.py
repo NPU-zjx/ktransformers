@@ -135,9 +135,11 @@ def score(out, model):
             else:
                 raise ValueError(f"Unsupported reward data_source: {source}")
             penalty = min(-(len(response)-(maximum-buffer))/buffer,0) if buffer else 0.
-            logps = meta['output_token_logprobs']
-            assert [x[1] for x in logps] == response
-            assert all(math.isfinite(x[0]) for x in logps)
+            logps = []
+            if recipe.get("calculate_log_probs", True):
+                logps = meta["output_token_logprobs"]
+                if [x[1] for x in logps] != response or not all(math.isfinite(x[0]) for x in logps):
+                    raise ValueError("Rollout log probabilities do not match generated tokens")
             reward = base['score'] + penalty
             rows.append(dict(uid=uid, group=question['group'], prompt=question['prompt'],
                              response=response, reward=reward,policy_version=recipe['policy_version'],

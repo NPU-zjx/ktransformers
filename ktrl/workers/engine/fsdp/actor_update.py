@@ -19,7 +19,8 @@ from kt_kernel.sft.profiler import collect_kt_sft_profile
 
 from ktrl.configs.recipe import architecture_spec, load_plan
 from ktrl.trainer.cpu_thread_scope import cpu_intraop_threads
-from ktrl.trainer.grpo import policy_loss_sum, select_old_logp, token_tis_weights
+from ktrl.trainer.grpo import clip_options, policy_loss_sum
+from ktrl.trainer.rollout_correction import correction as correction_terms, freeze_response, loss_terms, rejection_plan
 from ktrl.trainer.gradient_audit import watch_loss_scale, gradient_snapshot, verify_clip, verify_clip_sampled
 from ktrl.trainer.master_adamw import MasterAdamW
 from ktrl.trainer.update_profile import UpdateStepProfiler
@@ -640,7 +641,7 @@ class Evidence(TrainerCallback):
 
     def check_update_direction(self,model):
         model.eval()
-        lookup={r['uid']:r for r in self.data.rows}
+        clip = clip_options(self.plan)
         correction = self.trainer.rollout_correction
         bypass = correction["bypass_mode"]
         records=[]
@@ -651,14 +652,14 @@ class Evidence(TrainerCallback):
                 logits=model(input_ids=ids,use_cache=False,logits_to_keep=n+1).logits[0,:-1]
                 new=TokenLogProbs.apply(logits,ids[0,-n:]).float().cpu()
                 old=torch.load(self.out/'old_logp'/f'{uid}.pt',weights_only=True)
-                before = (torch.load(self.out/'old_logp'/f'{uid}.actor-before.pt',weights_only=True)
-                          if bypass else old)
-                delta=(new-before).double()
+                # In bypass, old is the sampling policy. No separate pre-update Actor pass.
+                delta=(new-old).double()
                 assert torch.isfinite(delta).all()
-                proxy_delta = delta
-                if correction["rollout_is"] == "token":
-                    sampling = torch.tensor(row["rollout_logprobs"], dtype=torch.float32)
-                    proxy_delta = delta * token_tis_weights(old, sampling, correction["rollout_is_threshold"])
+                weights, kept = correction_terms(old, torch.tensor(row.get("rollout_logprobs", [])),
+                                                 torch.ones_like(old, dtype=torch.bool), correction)
+                proxy_delta = delta * kept
+                if weights is not None:
+                    proxy_delta = proxy_delta * weights
                 record = dict(uid=uid,advantage=row['advantage'],tokens=n,
                     mean_delta=delta.mean().item(),mean_absolute_delta=delta.abs().mean().item(),
                     weighted_delta_sum=(proxy_delta*row['advantage']).sum().item())
@@ -666,8 +667,8 @@ class Evidence(TrainerCallback):
                     mask = torch.ones_like(old, dtype=torch.bool)
                     advantage = torch.tensor(row["advantage"])
                     record["surrogate_loss_drop"] = (
-                        policy_loss_sum(before, old, advantage, mask) -
-                        policy_loss_sum(new, old, advantage, mask)
+                        policy_loss_sum(old, old, advantage, mask, **clip) -
+                        policy_loss_sum(new, old, advantage, mask, **clip)
                     ).item()
                 records.append(record)
                 del logits,ids,new,old,delta
@@ -685,7 +686,7 @@ class Evidence(TrainerCallback):
                     mean_delta=sum(r['mean_delta']*r['tokens'] for r in selected)/count if count else None,
                     mean_absolute_delta=sum(r['mean_absolute_delta']*r['tokens'] for r in selected)/count if count else None)
             save(self.out/'update-direction.json',dict(weighted_delta_sum=total,groups=groups,rows=all_rows,
-                surrogate_loss_drop=surrogate_drop, old_logp_source="rollout" if bypass else "actor",
+                surrogate_loss_drop=surrogate_drop, delta_reference="rollout" if bypass else "actor", old_logp_source="rollout" if bypass else "actor",
                 note='Zero-advantage samples can change through shared parameters; per-answer signs are diagnostics, not universal guarantees'))
         # A nonlinear multi-update policy need not improve this first-order proxy.
         # Record it as a diagnostic, never reject a valid optimizer step on its sign.
@@ -801,22 +802,17 @@ class GRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
                 uid = row["uid"]
                 n = len(row["response"])
                 ids = torch.tensor([row["prompt"] + row["response"]], device=torch.cuda.current_device())
-                logits = model(input_ids=ids, use_cache=False, logits_to_keep=n+1).logits[0,:-1]
-                actor_old = TokenLogProbs.apply(logits, ids[0,-n:]).detach()
-                old = select_old_logp(bypass_mode=self.rollout_correction["bypass_mode"],
-                    rollout_logp=torch.tensor(row.get("rollout_logprobs", []), device=ids.device),
-                    targets=ids[0,-n:], recompute=lambda: actor_old)
-                torch.save(old.cpu(), folder / f"{uid}.pt")
-                if self.rollout_correction["bypass_mode"]:
-                    torch.save(actor_old.cpu(), folder / f"{uid}.actor-before.pt")
-                sampling = torch.tensor(row.get("rollout_logprobs", []), device=ids.device)
-                if sampling.numel():
-                    delta = actor_old - sampling
-                    self.evidence.event("actor_rollout_logprob_difference", uid=uid,
-                        mean_abs=delta.abs().mean().item(), max_abs=delta.abs().max().item())
-                del logits, ids, actor_old, old
+                def recompute():
+                    logits = model(input_ids=ids, use_cache=False, logits_to_keep=n+1).logits[0, :-1]
+                    return TokenLogProbs.apply(logits, ids[0, -n:])
+                old = freeze_response(row, ids[0, -n:], recompute, self.rollout_correction, self.evidence.event)
+                torch.save(old, folder / f"{uid}.pt")
         model.train()
         dist.barrier()
+        self.rs_counts, self.rs_masks = rejection_plan(self.train_dataset, folder, self.rollout_correction)
+        if self.rs_counts:
+            self.evidence.event("rollout_rejection", kept_tokens=sum(int(m.sum()) for m in self.rs_masks.values()),
+                                input_tokens=self.train_dataset.valid_tokens)
         for row in self.train_dataset.rows:
             path = folder / f'{row["uid"]}.pt'
             self.old_hashes[row["uid"]] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -843,16 +839,11 @@ class GRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
         if hashlib.sha256(old_path.read_bytes()).hexdigest() != self.old_hashes[uid]:
             raise RuntimeError("Frozen old logp changed during PPO updates")
         old = torch.load(old_path, weights_only=True).to(ids.device).detach()
-        sampling = inputs["rollout_logprobs"]
         def token_logp():
             logits = model(input_ids=ids, use_cache=False, logits_to_keep=n+1).logits[0,:-1]
             return TokenLogProbs.apply(logits, targets)
-        weights = None
-        if self.rollout_correction["rollout_is"] == "token":
-            threshold = self.rollout_correction["rollout_is_threshold"]
-            weights = token_tis_weights(old, sampling, threshold)
-            self.evidence.event("rollout_token_tis", uid=uid, threshold=threshold,
-                                mean_weight=weights.mean().item(), max_weight=weights.max().item())
+        mask = torch.ones_like(targets, dtype=torch.bool)
+        weights, mask, denom = loss_terms(self, inputs, old, mask)
         tb = getattr(self, "train_breakdown", None)
         self.evidence.event("actor_forward_start", uid=uid)
         if tb is not None:
@@ -868,20 +859,23 @@ class GRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
         if tb is not None:
             tb.end_forward()
         assert torch.isfinite(current).all()
-        ratio = (current.detach() - old).exp()
-        advantage = inputs["advantage"]
-        plain = -advantage * ratio
-        clipped = -advantage * ratio.clamp(0.8, 1.28)
-        self.evidence.event("ppo_ratio", uid=uid, optimizer_step=self.state.global_step,
-            ppo_epoch=inputs["ppo_epoch"], minibatch=inputs["minibatch"],
-            tokens=n, ratio_mean=ratio.mean().item(), ratio_min=ratio.min().item(),
-            ratio_max=ratio.max().item(), nonunit_tokens=int((ratio != 1).sum()),
-            clip_fraction=(clipped > plain).float().mean().item(),
-            approx_kl=(old-current.detach()).mean().item())
+        clip = clip_options(self.evidence.plan)
+        delta = (current.detach() - old)[mask]
+        if delta.numel():
+            ratio = delta.clamp(-20, 20).exp()
+            advantage = inputs["advantage"]
+            plain = -advantage * ratio
+            clipped = -advantage * ratio.clamp(1 - clip["clip_low"], 1 + clip["clip_high"])
+            self.evidence.event("ppo_ratio", uid=uid, optimizer_step=self.state.global_step,
+                ppo_epoch=inputs["ppo_epoch"], minibatch=inputs["minibatch"],
+                tokens=delta.numel(), ratio_mean=ratio.mean().item(), ratio_min=ratio.min().item(),
+                ratio_max=ratio.max().item(), nonunit_tokens=int((ratio != 1).sum()),
+                clip_fraction=(clipped > plain).float().mean().item(),
+                approx_kl=-delta.mean().item())
         # Trainer divides by GAS; FSDP and KT divide by world size once.
-        numerator = policy_loss_sum(current, old, inputs["advantage"], torch.ones_like(targets,dtype=torch.bool),
-                                    rollout_is_weights=weights)
-        loss = numerator * dist.get_world_size() * self.current_gradient_accumulation_steps / inputs["loss_tokens"]
+        numerator = policy_loss_sum(current, old, inputs["advantage"], mask,
+                                    rollout_is_weights=weights, **clip)
+        loss = numerator * dist.get_world_size() * self.current_gradient_accumulation_steps / denom
         watch_loss_scale(loss,self.current_gradient_accumulation_steps,self.record_scale)
         self.seen.append(uid)
         self.step_seen.append(uid)

@@ -445,14 +445,14 @@ def monitor_publication_failure(folder,pid,stop):
             return
 
 
-def generate(client,folder,questions,inputs,policy,tp_size):
+def generate(client,folder,questions,inputs,policy,tp_size,*,calculate_log_probs=True):
     folder.mkdir()
     target=folder/'phase';target.mkdir()
     client.call('/start_profile',dict(activities=['KT_PHASE'],output_dir=str(target),record_shapes=False,with_stack=False))
     def one(pair):
         wave,index=pair
         uid=f'm4-w{wave}-q{index:02d}'
-        payload=dict(rid=f"{uid}-{uuid.uuid4().hex}",input_ids=questions[index]['prompt'],stream=False,return_logprob=True,
+        payload=dict(rid=f"{uid}-{uuid.uuid4().hex}",input_ids=questions[index]['prompt'],stream=False,return_logprob=calculate_log_probs,
             sampling_params=dict(temperature=1.,top_p=1.,top_k=-1,max_new_tokens=inputs['max_response_tokens'],
                 sampling_seed=inputs['seed']+questions[index]['dataset_row']*inputs['responses_per_prompt']+wave,
                 ignore_eos=False))
@@ -671,6 +671,7 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                         policy=f'v{actor_start}'
                         save(current/'round.json',dict(**plan['inputs'],policy_version=policy,
                             rollout_correction=plan["rollout_correction"],
+                            calculate_log_probs=plan["rollout"]["calculate_log_probs"],
                             reward=plan.get("reward", {"name": "auto"}),
                             dataset_batch=batch_index+1, dataset_rows=[q["dataset_row"] for q in questions],
                             actor_resume_checkpoint=str(checkpoint) if checkpoint and not resident_actor else None,
@@ -693,7 +694,8 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                                 checkpoint=str(checkpoint) if checkpoint else 'base'))
                         else:
                             with phase(current,f'live_rollout_{policy}'):
-                                tokens=generate(client,current/'rollout',questions,plan['inputs'],policy,rollout_tp)
+                                tokens=generate(client,current/'rollout',questions,plan['inputs'],policy,rollout_tp,
+                                                calculate_log_probs=plan["rollout"]["calculate_log_probs"])
                             replays=[json.loads((out/f'service/replays-rank{r}.json').read_text()) for r in range(rollout_tp)]
                             assert all(r.get(policy,0)>0 for r in replays)
                             save(current/'rollout-policy-proof.json',dict(version=policy,rank_replays=replays,

@@ -47,6 +47,13 @@ def token_tis_weights(old_logp, rollout_logp, threshold):
     return log_ratio.clamp(-20, 20).exp().clamp(max=threshold)
 
 
+def clip_options(plan):
+    """Take the loss and diagnostic bounds from the resolved training plan."""
+    algo = plan["algorithm_params"]
+    return dict(clip_low=algo["clip_ratio_low"], clip_high=algo["clip_ratio_high"],
+                dual_clip=algo["clip_ratio_c"])
+
+
 def policy_loss_sum(logp, old_logp, advantage, mask, clip_low=0.2, clip_high=0.28, dual_clip=3.0,
                     *, rollout_is_weights=None):
     """Return a sum over valid response tokens for global token-mean normalization."""

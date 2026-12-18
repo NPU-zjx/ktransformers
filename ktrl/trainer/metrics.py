@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from statistics import fmean
 
+from .rollout_correction import aggregate_drift
+
 
 def read_json(path):
     return json.loads(path.read_bytes())
@@ -48,7 +50,10 @@ def batch_metrics(out, path):
                 elif event["phase"] == "ppo_ratio":
                     ratios.append(event)
                 elif event["phase"] == "actor_rollout_logprob_difference":
-                    logp_diffs[event["uid"]] = event["mean_abs"]
+                    uid = event["uid"]
+                    if uid in logp_diffs:
+                        raise ValueError(f"Duplicate rollout discrepancy for {uid}")
+                    logp_diffs[uid] = event
     if len(losses) != len(rewards) * accepted.get("ppo_epochs", 1):
         raise ValueError(f"Loss evidence does not cover every response in {path}")
     world = plan["actor"]["world_size"]
@@ -62,10 +67,20 @@ def batch_metrics(out, path):
         ratio_clip_fraction=(sum(e["clip_fraction"]*e["tokens"] for e in ratios)/sum(e["tokens"] for e in ratios) if ratios else None),
         grad_norm=read_json(actor / "preoptimizer-rank0.json")["grad_norm_preclip"],
         token_mean_abs_actor_rollout_logp_diff=(
-            sum(logp_diffs[uid] * n for uid, n in token_counts.items()) / sum(token_counts.values())
+            sum(logp_diffs[uid]["mean_abs"] * n for uid, n in token_counts.items()) / sum(token_counts.values())
             if logp_diffs.keys() == token_counts.keys() else None
         ),
     )
+    if logp_diffs and any("prob_sum" in item for item in logp_diffs.values()):
+        if set(logp_diffs) != set(token_counts):
+            raise ValueError("Incomplete rollout discrepancy evidence")
+        for item in rewards:
+            expected = item.get("masked_assistant_tokens", item["response_tokens"])
+            if logp_diffs[item["uid"]].get("tokens") != expected:
+                raise ValueError("Rollout metric mask count differs from batch")
+        row.update(aggregate_drift(list(logp_diffs.values())))
+    else:
+        row["training/rollout_probs_diff_valid"] = 0
     return row
 
 

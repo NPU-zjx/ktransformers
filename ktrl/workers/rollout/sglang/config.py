@@ -10,7 +10,7 @@ def plan_rollout(config, model, recipe_dir, placement):
     fields(config, label, (
         "name", "tp_size", "native_gpu_moe", "kt_method", "kt_weight_path", "kt_num_gpu_experts",
         "kt_expert_placement_strategy", "init_expert_location", "kt_cpuinfer", "kt_threadpool_count", "mem_fraction_static", "enable_prefix_cache", "disable_overlap_schedule",
-        "disable_custom_all_reduce", "reuse_cuda_graph",
+        "disable_custom_all_reduce", "reuse_cuda_graph", "calculate_log_probs",
     ))
     require(config.get("name", "sglang"), f"{label}.name", ("sglang",))
     weights = path_from(config.get("kt_weight_path", model["path"]), f"{label}.kt_weight_path", recipe_dir)
@@ -19,7 +19,7 @@ def plan_rollout(config, model, recipe_dir, placement):
     mem_fraction = config.get("mem_fraction_static", 0.35)
     if type(mem_fraction) not in (int, float) or not 0 < mem_fraction <= 1:
         raise ValueError(f"{label}.mem_fraction_static must be in (0, 1]")
-    for key in ("enable_prefix_cache", "disable_overlap_schedule", "disable_custom_all_reduce", "native_gpu_moe", "reuse_cuda_graph"):
+    for key in ("enable_prefix_cache", "disable_overlap_schedule", "disable_custom_all_reduce", "native_gpu_moe", "reuse_cuda_graph", "calculate_log_probs"):
         if type(config.get(key, False)) is not bool:
             raise ValueError(f"{label}.{key} must be boolean")
     args = {
@@ -71,5 +71,6 @@ def plan_rollout(config, model, recipe_dir, placement):
         "server_args": args,
         **({"native_gpu_moe": True} if native else {}),
         **({"reuse_cuda_graph": True} if reuse else {}),
+        "calculate_log_probs": config.get("calculate_log_probs", True),
         "expert_placement": placement,
     }

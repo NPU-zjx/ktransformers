@@ -40,6 +40,27 @@ actor_rollout_ref:
 
 `reuse_cuda_graph: true` 由服务在睡眠唤醒和原地更新前后核对图、参数和缓冲区。地址或布局变化会阻断发布。完整检查点恢复仍重新捕获一次。通信后端单独配置。
 
+### 发布与训推概率
+
+下列字段合并到原配方同名节点。默认在 Actor 重算 old logp，记录有效生成 token 上的概率差，训练损失不做修正。
+
+```yaml
+actor_rollout_ref:
+  rollout:
+    calculate_log_probs: true  # false 关闭 rollout 逐 token 概率采集
+algorithm:
+  rollout_correction:
+    bypass_mode: false  # true 直接使用 rollout logp，跳过 old logp 前向
+    rollout_is: null  # null | token | sequence
+    rollout_is_threshold: 2.0
+    rollout_rs: null  # 例如 token_k1，启用时同时设置 rollout_rs_threshold
+    rollout_rs_threshold: null
+```
+
+- 旁路、IS 和 RS 都要求启用概率采集。旁路与两项修正互斥。旁路下没有独立的 Actor 旧概率，指标缺失有明确含义。
+- IS 使用 π_old/μ，支持单一正上限。RS 只改变训练掩码，整批均被拒绝时停止更新。例如 `rollout_rs: token_k1` 配 `rollout_rs_threshold: 2.0` 保留比率在 [0.5, 2] 内的 token。可组合逗号分隔的规则。支持 token、seq_sum、seq_mean 的 k1/k2/k3 及 seq_max 的 k2/k3。
+- 通过 `metrics.jsonl` 的 `rollout_diff_tokens`、`token_mean_abs_actor_rollout_logp_diff` 及 `training/rollout_probs_diff_mean` 查看统计。概率差与 logp 差单位不同。
+
 ## Qwen3-30B-A3B 配方
 
 - HotpotQA 配方使用输入2560、输出1024、总上下文3584，8题×4答，minibatch4题，ppo_epochs1，TP8/FSDP2八rank，GAS2。

@@ -133,7 +133,7 @@ actor_rollout_ref:
 
 上述两轮是 KTRL1.0.1 的历史验收。新运行的 `accepted.json` 记录实际优化器更新数，`data-cursor.json` 记录消耗批数，`prompt-provenance.json` 记录数据哈希和原始行号顺序。每轮另保留阶段耗时、Actor 跨轮检查、发布证明、回放及显存采样。
 
-训推 logp 偏差单独记录。`algorithm.rollout_correction.bypass_mode` 默认 `false`，由 Actor 重算 old logp，与 GPU 对照一致。设为 `true` 时直接使用 KT-SGLang 已记录的逐 token logp，不使用 Actor 计算的概率作为 old；当前审计模式仍额外执行整批 Actor 前向以记录训推差异，因此不宣称这条模式已经节省前向开销。GRPO 的策略比率直接比较当前 Actor 与 rollout。`rollout_is: token` 是 Actor 重算模式的独立校正选项，不能和 bypass 同时开启。两个可选路径仍待 GPU 验收。运行 `python3 -B -m ktrl.trainer.metrics "$RUN_DIR"` 可汇总已完成批次的指标。[离线回归](../tests/ktrl/README.md)
+训推偏差默认只记录。单轮与多轮均使用生成 token 汇总绝对 logp 差和选中 token 的概率差，排除环境反馈。详见[实现](trainer/rollout_correction.py)和[配置](../examples/ktrl/README.md)。默认由 Actor 重算 old logp。开启旁路后，直接使用 rollout 概率作 PPO 分母，跳过冻结阶段的额外 Actor 前向。此时没有独立的两端概率，差异指标不可用。单轮更新后诊断也以 rollout 为参考。使用 Actor 重算时可选择 token 或 sequence 重要性权重及拒绝规则，均需单独评估训练效果。运行 `python3 -B -m ktrl.trainer.metrics "$RUN_DIR"` 可汇总已完成批次的指标。[离线回归](../tests/ktrl/README.md)
 
 ## 当前变更验收状态
 

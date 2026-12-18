@@ -92,6 +92,7 @@ class KtrlSharedAgent:
         response_length: int,
         sampling_params: dict[str, Any],
         enable_thinking: bool = True,
+        calculate_log_probs: bool = True,
         bundle: str | Path | None = None,
         bridge_python: str | None = None,
         trace_dir: str | Path | None = None,
@@ -103,6 +104,7 @@ class KtrlSharedAgent:
         self.prompt_length = int(prompt_length)
         self.response_length = int(response_length)
         self.sampling_params = dict(sampling_params)
+        self.calculate_log_probs = calculate_log_probs
         self.bundle = str(Path(bundle or os.environ["SEVENTASK_BUNDLE"]).resolve())
         self.bridge_python = str(bridge_python or os.environ["SEVENTASK_BRIDGE_PYTHON"])
         self.trace_dir = str(trace_dir) if trace_dir is not None else os.environ.get("SEVENTASK_TRACE_DIR")
@@ -125,12 +127,12 @@ class KtrlSharedAgent:
         prompt_ids: list[int],
         max_new_tokens: int,
         sampling_seed: int,
-    ) -> tuple[list[int], list[float], float]:
+    ) -> tuple[list[int], list[float] | None, float]:
         payload = dict(
             rid=f"{session}-t{turn_index:03d}-{uuid4().hex[:8]}",
             input_ids=list(prompt_ids),
             stream=False,
-            return_logprob=True,
+            return_logprob=self.calculate_log_probs,
             sampling_params=dict(
                 self.sampling_params,
                 max_new_tokens=int(max_new_tokens),
@@ -142,6 +144,11 @@ class KtrlSharedAgent:
             t0 = time.monotonic()
             result = await asyncio.to_thread(self.client.call, "/generate", payload, timeout=18000)
             elapsed = time.monotonic() - t0
+        if not self.calculate_log_probs:
+            ids = result["output_ids"]
+            if not ids or any(type(t) is not int or t < 0 for t in ids):
+                raise ValueError("Missing or invalid rollout token IDs")
+            return ids, None, elapsed
         token_ids, logprobs = _extract_token_ids_and_logprobs(result)
         return token_ids, logprobs, elapsed
 
@@ -189,7 +196,7 @@ class KtrlSharedAgent:
 
             ids: list[int] = list(prompt)
             mask: list[int] = []
-            logp: list[float] = []
+            logp: list[float] | None = [] if self.calculate_log_probs else None
             cap = self.response_length
             limit = int(self.shared_tasks.TASKS[task]["max_action_tokens"])
             versions: dict[str, int] = {}
@@ -282,9 +289,9 @@ class KtrlSharedAgent:
             env_s += time.monotonic() - t_fin0
 
             response_ids = ids[len(prompt) :]
-            if len(response_ids) != len(mask) or len(response_ids) != len(logp):
+            if len(response_ids) != len(mask) or (logp is not None and len(response_ids) != len(logp)):
                 raise ValueError(
-                    f"Response alignment mismatch: ids={len(response_ids)}, mask={len(mask)}, logp={len(logp)}"
+                    f"Response alignment mismatch: ids={len(response_ids)}, mask={len(mask)}, logp={len(logp or [])}"
                 )
             gen_total = sum(int(t["generated_tokens"]) for t in turns)
             if sum(mask) != gen_total:
@@ -314,7 +321,7 @@ class KtrlSharedAgent:
                 prompt=prompt,
                 response=response_ids,
                 response_mask=mask,
-                rollout_logprobs=logp,
+                rollout_logprobs=logp or [],
                 reward=score,
                 policy_version=policy_version,
                 weight_version_min=versions.get("min_global_steps", policy_step),
@@ -369,6 +376,7 @@ def run_multiturn_rollout_and_score(
             prompt_length=inputs["max_prompt_tokens"],
             response_length=inputs["max_response_tokens"],
             sampling_params=sampling_params,
+            calculate_log_probs=plan["rollout"].get("calculate_log_probs", True),
             enable_thinking=bool(rollout_cfg.get("enable_thinking", True)),
             bundle=mt.get("bundle"),
             bridge_python=mt.get("bridge_python"),
