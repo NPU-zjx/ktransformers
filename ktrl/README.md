@@ -58,6 +58,16 @@ KT 原生函数在全部层中选出 48 × 64 个专家，每层的数量和 ID 
 
 常驻模式每轮导出模型供推理发布，导出大小取决于模型；35B 历史约70.86 GiB。多轮运行在确认新版发布后仅移除本次运行被替代的权重分片，保留发布清单、日志和压缩的原始生成证据。trainer.save_freq（0 表示关闭）指定每隔多少个已更新的 RL 轮次保存完整状态；其余轮次只导出模型。--resume-from 指向已成功发布、带 ktrl-resume.json 的完整 checkpoint，恢复时使用新的输出目录。模型、数据、优化器/PPO 配置必须匹配，trainer.steps 表示整个数据计划的批数。trainer.keep_full_checkpoints 默认保留本次运行最新 1 个完整 checkpoint，只在较新完整状态成功发布后删除过期二进制；JSON、日志保留。旧运行及恢复来源目录不自动删除。保存时需预留新旧完整状态同时存在的磁盘空间。完整 checkpoint 恢复已在真实 GPU 上执行：从 checkpoint-20 恢复后继续完成第 11–19 个有更新的 RL 轮次；详见下方证据快照。
 
+**单独复制检查点续训**。将已成功发布的完整 `checkpoint-N/` 目录整体复制到新位置，用原配方、可访问的模型和数据、新输出目录启动。无需复制旧的 `round-*/actor/update-rank*.json`。仅导出的模型权重或已清退的检查点无法续训。
+
+```bash
+python -m ktrl run --config recipe.yaml --output-dir new-run --resume-from /data/checkpoint-16
+```
+
+单轮任务的 Actor 默认检查训练步数、学习率调度进度和 Adam 状态。若需逐点复核原训练记录，在已有的 `trainer` 配置下加 `resume_audit: true`（默认 `false`）。此时保留原目录结构 `actor/trainer/checkpoint-N/` 和 `actor/update-rank*.json`，任一 rank 的记录缺失或抽查值不符都会报错。多轮环境 Actor 不提供该日志审计选项。
+
+每个 rank 的 `resume-rank*.json` 记录 `audit_source`。普通磁盘恢复为 `none`，外部日志审计为 `update_log`，同一常驻 Actor 跨轮使用内存样本核对为 `memory`。
+
 ## 入口与环境
 
 在单台 Linux GPU 主机上，按仓库的 KT 安装说明准备支持 KT 的 PyTorch、Transformers、Accelerate 和原生 SGLang 环境，安装 PyYAML 与 PyArrow，并初始化锁定的 `third_party/sglang` 子模块。Actor 已有 Qwen3.5 MoE 历史运行和 Qwen3Moe 30B SynSQL 在线运行证据。

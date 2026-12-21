@@ -12,6 +12,7 @@ import torch
 import torch.distributed as dist
 from torch.utils.data import Dataset, SequentialSampler
 from ktrl.trainer.ppo_schedule import schedule
+from ktrl.trainer.resume import verify_actor_resume
 import transformers
 from transformers import Trainer, TrainerCallback, TrainingArguments
 from kt_kernel.sft import get_kt_named_trainable_params, get_kt_rank_local_parameter_names
@@ -153,6 +154,7 @@ class Evidence(TrainerCallback):
         self.samples = []
         self.probe_before = None
         self.resident_rounds = None
+        self.previous_records = None
         self._last_released_step = start_step
 
     def event(self, phase, **fields):
@@ -179,33 +181,8 @@ class Evidence(TrainerCallback):
         expected_cpu_ndim = 1 if storage_mode == "packed" else 3
         cpu = [(n, p) for n, p in owned if p.device.type == "cpu" and p.ndim == expected_cpu_ndim]
         self.cpu_parameters = cpu
-        assert state.global_step == self.start_step
-        if self.start_step:
-            assert trainer.lr_scheduler.last_epoch == self.start_step // self.plan["actor"]["optimizer_steps_per_rollout"]
-            assert optimizer.state, 'Resume must restore nonempty Adam state'
-            for record in optimizer.state.values():
-                if 'step' in record:
-                    assert int(record['step']) == self.start_step
-            previous = self.previous_round if self.resident_rounds else self.resume_checkpoint.parent.parent
-            records = json.loads((previous/f'update-rank{self.rank}.json').read_text())
-            named = dict(model.named_parameters())
-            named.update(owned)
-            checked = 0
-            for record in records:
-                parameter = named[record['name']]
-                slots = optimizer.state[parameter]
-                assert int(slots['step']) == self.start_step
-                for point in record['examples']:
-                    i = point['local_flat_index']
-                    assert local_tensor(parameter).detach().reshape(-1)[i].item() == point['after']
-                    for key in ('exp_avg','exp_avg_sq')+ (('master',) if 'master' in point else ()):
-                        assert local_tensor(slots[key]).reshape(-1)[i].item() == point[key]
-                    checked += 1
-            assert checked > 0
-            save(self.out/f'resume-rank{self.rank}.json',dict(checkpoint=str(self.resume_checkpoint),
-                restored_step=self.start_step,scheduler_epoch=trainer.lr_scheduler.last_epoch,
-                exact_parameter_and_moment_positions=checked,verified_before_backward=True,
-                resident=bool(self.resident_rounds),pid=os.getpid()))
+        if state.global_step != self.start_step:
+            raise ValueError("Actor global step differs from expected start step")
         expert_layers = len(model._kt_wrappers)
         assert expert_layers and len(cpu) == (3 * expert_layers if self.rank == 0 else 0), (self.rank, len(cpu))
         shards = [(n, p) for n, p in model.named_parameters() if hasattr(p, "to_local")]
@@ -226,6 +203,17 @@ class Evidence(TrainerCallback):
                      next((n,p) for n,p in shards if ".self_attn.q_proj.weight" in n)]
         self.samples = [("cpu_expert", *cpu[0])] if cpu else []
         self.samples.extend((role,n,p) for role,(n,p) in zip(("gpu_router","gpu_attention"),gpu_names))
+        if self.start_step:
+            proof = verify_actor_resume(
+                optimizer=optimizer, samples={name: p for _, name, p in self.samples},
+                step=self.start_step,
+                scheduler_epoch=trainer.lr_scheduler.last_epoch, plan=self.plan,
+                checkpoint=self.resume_checkpoint, rank=self.rank, previous_records=self.previous_records,
+            )
+            save(self.out/f'resume-rank{self.rank}.json',dict(checkpoint=str(self.resume_checkpoint),
+                restored_step=self.start_step,scheduler_epoch=trainer.lr_scheduler.last_epoch,
+                **proof,verified_before_backward=True,
+                resident=bool(self.resident_rounds),pid=os.getpid()))
         save(self.out / f"inventory-rank{self.rank}.json", dict(
             fsdp2=True, kt=True, wrappers=len(model._kt_wrappers), cpu_parameters=[
                 {"name":n, "shape":list(p.shape), "dtype":str(p.dtype),"device":str(p.device)} for n,p in cpu],
@@ -333,6 +321,8 @@ class Evidence(TrainerCallback):
         sample_ns = time.perf_counter_ns() - sample_t0
         json_t0 = time.perf_counter_ns()
         save(self.out / f"update-rank{self.rank}.json",records)
+        if self.resident_rounds:
+            self.previous_records = records  # Scalar samples only, no tensor references.
         json_ns = time.perf_counter_ns() - json_t0
         post_ns = time.perf_counter_ns() - post_t0
         post_cpu_ns = time.process_time_ns() - post_c0
@@ -533,7 +523,6 @@ class Evidence(TrainerCallback):
             if release_outcome == "stop" or self.round_index == self.resident_rounds:
                 control.should_training_stop = True
                 return control
-            self.previous_round = self.out
             run_root = self.out.parent.parent
             next_round = run_root / f"round-{self.round_index + 1:02d}"
             deadline = time.monotonic() + 21600
@@ -1061,7 +1050,6 @@ def main(config_path, batch_dir, folder, restore_from=None, resume_training=Fals
     start_step = json.loads((restore_from/'trainer_state.json').read_text())['global_step'] if resume_training else 0
     evidence = Evidence(folder, dataset,start_step)
     evidence.resume_checkpoint = restore_from
-    evidence.previous_round = restore_from.parent.parent if restore_from else None
     evidence.resident_rounds = resident_rounds
     evidence.resident_smoke = validation and bool(resident_rounds)
     evidence.plan = plan

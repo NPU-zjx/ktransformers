@@ -568,7 +568,7 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
     if mt_enabled:
         from ktrl.trainer.multiturn.observer import emit_observer_config, require_formal_observer_level, resolve_profiles_dir
         require_formal_observer_level()
-    from .resume import load_resume, contract, retire_old_full_checkpoints
+    from .resume import check_resume_proof, load_resume, contract, retire_old_full_checkpoints
     resume = load_resume(resume_from, plan) if resume_from else None
     gpu_experts = plan["rollout"]["expert_placement"]["gpu"]["count"]
     if gpu_experts and not resident_actor:
@@ -731,7 +731,8 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                         args=['-m','torch.distributed.run','--standalone',f'--nproc_per_node={actor_world}',
                             '--module',actor_module,'--config',str(config),
                             '--batch-dir',str(current/'batch'),'--out',str(current/'actor')]
-                        if checkpoint and (not resident_actor or actor_proc is None):
+                        from_disk = checkpoint is not None and (not resident_actor or actor_proc is None)
+                        if from_disk:
                             args+=['--restore-from',str(checkpoint),'--resume-training']
                         model_only = ((not (plan['save_freq'] and step % plan['save_freq'] == 0)) if resident_actor
                                       else (final_model_only and step == steps))
@@ -754,13 +755,10 @@ def run(config,out,*,steps=2,final_model_only=False,resident_actor=False,resume_
                         if step > 1 and not mt_enabled:
                             for rank in range(actor_world):
                                 resumed=json.loads((current/f'actor/resume-rank{rank}.json').read_text())
-                                assert resumed['restored_step']==actor_start and resumed['scheduler_epoch']==step-1
-                                assert resumed['exact_parameter_and_moment_positions']>0
-                                if resident_actor:
+                                check_resume_proof(resumed, step=actor_start, epoch=step-1,
+                                                   from_disk=from_disk, audit=plan["resume_audit"])
+                                if resident_actor and not from_disk:
                                     previous_path = out/f'round-{step-1:02d}/actor/resident-rank{rank}.json'
-                                    if not previous_path.exists() and resume and step == resume['completed_rounds']+1:
-                                        assert resumed['restored_step'] == resume['optimizer_steps']
-                                        continue
                                     previous=json.loads(previous_path.read_text())
                                     latest=json.loads((current/f'actor/resident-rank{rank}.json').read_text())
                                     assert resumed['resident'] and resumed['pid']==previous['pid']==latest['pid']

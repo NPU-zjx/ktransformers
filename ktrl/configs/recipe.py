@@ -480,7 +480,15 @@ def load_plan(config_path, *, steps=None, profiling=None):
             raise ValueError(f"missing KT backend source: {REPO / backend['native_source']}")
     ref = optional_role(group.get("ref", {}), "actor_rollout_ref.ref")
     critic = optional_role(cfg.get("critic", {}), "critic")
-    trainer = fields(cfg.get("trainer", {}), "trainer", ("steps", "gradient_accumulation_steps", "optimizer_schedule_steps", "save_freq", "keep_full_checkpoints", "export_final_hf"))
+    trainer = fields(cfg.get("trainer", {}), "trainer", (
+        "steps", "gradient_accumulation_steps", "optimizer_schedule_steps", "save_freq",
+        "keep_full_checkpoints", "export_final_hf", "resume_audit",
+    ))
+    resume_audit = trainer.get("resume_audit", False)
+    if type(resume_audit) is not bool:
+        raise ValueError("trainer.resume_audit must be boolean")
+    if resume_audit and multiturn["enabled"]:
+        raise ValueError("trainer.resume_audit requires the single-turn Actor's update logs")
     num_steps = integer(trainer.get("steps", 1) if steps is None else steps, "trainer.steps")
     inputs = plan_inputs(cfg.get('data', {}),path.parent)
     mini_prompts = actor["ppo_mini_batch_size"] or inputs["prompts_per_step"]
@@ -526,6 +534,7 @@ def load_plan(config_path, *, steps=None, profiling=None):
         "keep_full_checkpoints": integer(trainer.get("keep_full_checkpoints", 1), "trainer.keep_full_checkpoints"),
         "save_freq": integer(trainer.get("save_freq", 0), "trainer.save_freq", 0),
         "export_final_hf": bool(trainer.get("export_final_hf", False)),
+        "resume_audit": resume_audit,
         "max_updates": num_steps,
         "profiling": profile_windows(preset),
         "resources": {

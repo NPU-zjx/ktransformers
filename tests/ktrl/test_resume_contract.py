@@ -37,6 +37,32 @@ class ResumeContractTest(unittest.TestCase):
             plan["gradient_accumulation_steps"]=4
             with self.assertRaises(ValueError):load_resume(p,plan)
 
+    def test_only_explicit_audit_requires_external_rank_logs(self):
+        plan = {k: {} for k in ("model", "expert_placement", "inputs", "rollout_correction")}
+        plan.update(gradient_accumulation_steps=2, optimizer_schedule_steps=4, max_updates=3)
+        plan["actor"] = {"optimizer_steps_per_rollout": 1, "world_size": 8}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "trainer/checkpoint-1"
+            path.mkdir(parents=True)
+            (path / "trainer_state.json").write_text('{"global_step": 1}')
+            (path / "ktrl-resume.json").write_text(json.dumps(dict(
+                contract=contract(plan), optimizer_steps=1, completed_rounds=1, batches_consumed=1,
+            )))
+            for name in ("kt_optimizer.index.json", "scheduler.pt"):
+                with self.assertRaisesRegex(ValueError, name):
+                    load_resume(path, plan)
+                (path / name).touch()
+            self.assertEqual(load_resume(path, plan)["optimizer_steps"], 1)
+            plan["resume_audit"] = True
+            for rank in range(8):
+                with self.assertRaisesRegex(ValueError, f"update-rank{rank}.json"):
+                    load_resume(path, plan)
+                (Path(directory) / f"update-rank{rank}.json").write_text("[]")
+            self.assertEqual(load_resume(path, plan)["optimizer_steps"], 1)
+            (path / "trainer_state.json").write_text('{"global_step": 2}')
+            with self.assertRaisesRegex(ValueError, "optimizer step"):
+                load_resume(path, dict(plan, resume_audit=False))
+
     def test_retention_preserves_logs_and_newest_checkpoint(self):
         with tempfile.TemporaryDirectory() as t:
             root=Path(t)

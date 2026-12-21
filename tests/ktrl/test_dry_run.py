@@ -53,6 +53,21 @@ class DryRunTest(unittest.TestCase):
             cwd=ROOT, capture_output=True, text=True, check=False,
         )
 
+    def test_resume_audit_is_an_optional_boolean(self):
+        result = self.invoke("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIs(json.loads(result.stdout)["resume_audit"], False)
+        for value in (True, False, "false", 1, None):
+            with self.subTest(value=value):
+                self.config["trainer"]["resume_audit"] = value
+                result = self.invoke("--dry-run")
+                if type(value) is bool:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIs(json.loads(result.stdout)["resume_audit"], value)
+                else:
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("trainer.resume_audit must be boolean", result.stderr)
+
     def test_rollout_collective_keeps_cuda_graphs(self):
         rollout = self.config["actor_rollout_ref"]["rollout"]
         key = "disable_custom_all_reduce"
