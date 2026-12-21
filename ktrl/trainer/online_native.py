@@ -306,79 +306,79 @@ def service(config,folder,plan):
     folder.mkdir()
     rollout=plan["rollout"]
     args=rollout['server_args']
-    with socket.socket() as probe:
-        probe.bind(('127.0.0.1',0));port=probe.getsockname()[1]
-    name='ktrl-'+uuid.uuid4().hex[:12]
-    argv=[runtime.get("rollout_python") or runtime["python"],'-m',rollout['native_entrypoint']]
-    for key,value in args.items():
-        if value is None:
-            continue
-        if isinstance(value,bool):
-            if value:argv+=['--'+key.replace('_','-')]
-        elif isinstance(value,list):
-            argv+=['--'+key.replace('_','-'), *(str(v) for v in value)]
-        else:
-            argv+=['--'+key.replace('_','-'),str(value)]
-    batch = plan["inputs"]["responses_per_update"]
-    argv+=['--host','127.0.0.1','--port',str(port),'--served-model-name',name,
-        '--context-length',str(plan['inputs']['context_length'])]
-    if 'max_running_requests' not in args:
-        argv+=['--max-running-requests',str(batch)]
-    if 'chunked_prefill_size' not in args:
-        argv+=['--chunked-prefill-size',str(plan["inputs"]["max_prompt_tokens"])]
-    if 'cuda_graph_bs' not in args and 'cuda_graph_max_bs' not in args:
-        argv+=['--cuda-graph-max-bs',str(batch)]
-    argv+=['--disable-shared-experts-fusion','--random-seed',str(plan['inputs']['seed']),
-        '--skip-server-warmup','--enable-memory-saver','--enable-weights-cpu-backup']
-    if 'sampling_backend' not in args:
-        argv+=['--sampling-backend','pytorch']
-    if 'json_model_override_args' not in args:
-        cfg_json = Path(plan['model']['path']) / 'config.json'
-        if cfg_json.is_file():
-            mcfg = json.loads(cfg_json.read_text(encoding='utf-8'))
-            if mcfg.get('rope_theta') is not None:
-                argv += ['--json-model-override-args', json.dumps({'rope_theta': mcfg['rope_theta']})]
-    env=environment(folder,False,runtime,omp_threads=plan['actor'].get('omp_num_threads'))
-    env['KTRL_REUSE_CUDA_GRAPH'] = '1' if rollout.get('reuse_cuda_graph') else '0'
-    env.pop('KTRL_NATIVE_GPU_EXPERTS', None)
-    if rollout.get('native_gpu_moe'):
-        env['KTRL_NATIVE_GPU_EXPERTS'] = str(rollout['expert_placement']['gpu']['count'])
-    env['KTRL_EXCLUSIVE_CPU_PACKED'] = '1' if plan['actor']['exclusive_cpu_packed_weights'] else '0'
-    save(folder/'launch.json',dict(argv=argv,environment=env_subset(env),name=name,port=port))
-    with (folder/'server.log').open('x') as log:
-        proc=subprocess.Popen(argv,env=env,cwd=REPO,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
-    save(folder/'process.json',dict(pid=proc.pid,process_group=proc.pid))
-    monitor_stop=threading.Event()
-    monitor=threading.Thread(target=monitor_publication_failure,args=(folder,proc.pid,monitor_stop),daemon=True)
-    monitor.start()
-    client=SGLangClient(f'http://127.0.0.1:{port}')
-    try:
-        skip_exact = {'max_total_tokens', 'cuda_graph_bs', 'piecewise_cuda_graph_tokens'}
-        expected={k: v for k, v in args.items() if v is not None and k not in skip_exact}
-        expected.update(enable_memory_saver=True,context_length=plan['inputs']['context_length'],
-            served_model_name=name,disable_cuda_graph=False)
-        wait_ready(client, lambda: proc.poll() is None, expected, folder)
-        yield client,proc.pid
-    finally:
-        monitor_stop.set();monitor.join(timeout=2)
-        # The HTTP parent may already have exited after a worker fault. Its
-        # remaining worker process group still belongs to this service.
+    from .service_ports import reserve_service_port
+    with reserve_service_port(folder) as port:
+        name='ktrl-'+uuid.uuid4().hex[:12]
+        argv=[runtime.get("rollout_python") or runtime["python"],'-m',rollout['native_entrypoint']]
+        for key,value in args.items():
+            if value is None:
+                continue
+            if isinstance(value,bool):
+                if value:argv+=['--'+key.replace('_','-')]
+            elif isinstance(value,list):
+                argv+=['--'+key.replace('_','-'), *(str(v) for v in value)]
+            else:
+                argv+=['--'+key.replace('_','-'),str(value)]
+        batch = plan["inputs"]["responses_per_update"]
+        argv+=['--host','127.0.0.1','--port',str(port),'--served-model-name',name,
+            '--context-length',str(plan['inputs']['context_length'])]
+        if 'max_running_requests' not in args:
+            argv+=['--max-running-requests',str(batch)]
+        if 'chunked_prefill_size' not in args:
+            argv+=['--chunked-prefill-size',str(plan["inputs"]["max_prompt_tokens"])]
+        if 'cuda_graph_bs' not in args and 'cuda_graph_max_bs' not in args:
+            argv+=['--cuda-graph-max-bs',str(batch)]
+        argv+=['--disable-shared-experts-fusion','--random-seed',str(plan['inputs']['seed']),
+            '--skip-server-warmup','--enable-memory-saver','--enable-weights-cpu-backup']
+        if 'sampling_backend' not in args:
+            argv+=['--sampling-backend','pytorch']
+        if 'json_model_override_args' not in args:
+            cfg_json = Path(plan['model']['path']) / 'config.json'
+            if cfg_json.is_file():
+                mcfg = json.loads(cfg_json.read_text(encoding='utf-8'))
+                if mcfg.get('rope_theta') is not None:
+                    argv += ['--json-model-override-args', json.dumps({'rope_theta': mcfg['rope_theta']})]
+        env=environment(folder,False,runtime,omp_threads=plan['actor'].get('omp_num_threads'))
+        env['KTRL_REUSE_CUDA_GRAPH'] = '1' if rollout.get('reuse_cuda_graph') else '0'
+        env.pop('KTRL_NATIVE_GPU_EXPERTS', None)
+        if rollout.get('native_gpu_moe'):
+            env['KTRL_NATIVE_GPU_EXPERTS'] = str(rollout['expert_placement']['gpu']['count'])
+        env['KTRL_EXCLUSIVE_CPU_PACKED'] = '1' if plan['actor']['exclusive_cpu_packed_weights'] else '0'
+        save(folder/'launch.json',dict(argv=argv,environment=env_subset(env),name=name,port=port))
+        with (folder/'server.log').open('x') as log:
+            proc=subprocess.Popen(argv,env=env,cwd=REPO,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+        save(folder/'process.json',dict(pid=proc.pid,process_group=proc.pid))
+        monitor_stop=threading.Event()
+        monitor=threading.Thread(target=monitor_publication_failure,args=(folder,proc.pid,monitor_stop),daemon=True)
+        monitor.start()
+        client=SGLangClient(f'http://127.0.0.1:{port}')
         try:
-            os.killpg(proc.pid,signal.SIGTERM)
-        except ProcessLookupError:pass
-        try:proc.wait(timeout=90)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid,signal.SIGKILL);proc.wait(timeout=30)
-        deadline=time.monotonic()+30
-        while True:
-            try:os.killpg(proc.pid,0)
-            except ProcessLookupError:break
-            if time.monotonic()>=deadline:
-                try:os.killpg(proc.pid,signal.SIGKILL)
-                except ProcessLookupError:pass
-                break
-            time.sleep(.5)
-        save(folder/'exit.json',dict(pid=proc.pid,exit_code=proc.returncode))
+            skip_exact = {'max_total_tokens', 'cuda_graph_bs', 'piecewise_cuda_graph_tokens'}
+            expected={k: v for k, v in args.items() if v is not None and k not in skip_exact}
+            expected.update(enable_memory_saver=True,context_length=plan['inputs']['context_length'],
+                served_model_name=name,disable_cuda_graph=False)
+            wait_ready(client, lambda: proc.poll() is None, expected, folder)
+            yield client,proc.pid
+        finally:
+            monitor_stop.set();monitor.join(timeout=2)
+            # The HTTP parent may already have exited after a worker fault. Its
+            # remaining worker process group still belongs to this service.
+            try:
+                os.killpg(proc.pid,signal.SIGTERM)
+            except ProcessLookupError:pass
+            try:proc.wait(timeout=90)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid,signal.SIGKILL);proc.wait(timeout=30)
+            deadline=time.monotonic()+30
+            while True:
+                try:os.killpg(proc.pid,0)
+                except ProcessLookupError:break
+                if time.monotonic()>=deadline:
+                    try:os.killpg(proc.pid,signal.SIGKILL)
+                    except ProcessLookupError:pass
+                    break
+                time.sleep(.5)
+            save(folder/'exit.json',dict(pid=proc.pid,exit_code=proc.returncode))
 
 
 def _pid_is_dead_or_zombie(worker_pid: int) -> bool:
