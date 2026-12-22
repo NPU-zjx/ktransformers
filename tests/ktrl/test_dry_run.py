@@ -53,6 +53,30 @@ class DryRunTest(unittest.TestCase):
             cwd=ROOT, capture_output=True, text=True, check=False,
         )
 
+    def test_gradient_parking(self):
+        actor = self.config["actor_rollout_ref"]["actor"]
+        for value in (None, {}, {"enabled": False}, {"enabled": True}, {"enabled": True, "overlap": True}):
+            with self.subTest(value=value):
+                if value is not None:
+                    actor["gradient_parking"] = value
+                result = self.invoke("--dry-run")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                planned = json.loads(result.stdout)["actor"]
+                if value and value.get("enabled"):
+                    self.assertEqual(planned["gradient_parking"], dict(
+                        enabled=True, overlap=value.get("overlap", False), min_sequence_length=24576,
+                        chunk_size_mb=16))
+                else:
+                    self.assertNotIn("gradient_parking", planned)
+        for value in ({"enabled": "true"}, {"overlap": True}, {"enabled": True, "overlap": 1},
+                      {"min_sequence_length": 0}, {"chunk_size_mb": 0}, {"chunk_size_mb": 257},
+                      {"unknown": 1}):
+            with self.subTest(value=value):
+                actor["gradient_parking"] = value
+                result = self.invoke("--dry-run")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("gradient_parking", result.stderr)
+
     def test_resume_audit_is_an_optional_boolean(self):
         result = self.invoke("--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)

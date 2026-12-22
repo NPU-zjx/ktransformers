@@ -77,7 +77,7 @@ def plan_actor(config, placement):
         "stream_cpu_expert_publication", "reclaim_actor_packed_pages",
         "retire_actor_bf16_compute_copy", "bf16_restore_threads", "publication",
         "update_optimization", "precision", "activation_recompute",
-        "kt_full_weight_storage", "hot_experts_per_layer", "hot_expert_control",
+        "kt_full_weight_storage", "hot_experts_per_layer", "hot_expert_control", "gradient_parking",
     ))
     strategy = require(config.get("strategy", "fsdp2"), f"{label}.strategy", ("fsdp2",))
     scope = require(config.get("training_scope", "full"), f"{label}.training_scope", ("full",))
@@ -194,6 +194,17 @@ def plan_actor(config, placement):
             "adam_state_dtype": require(mode.get("adam_state_dtype", "float32"),
                                         f"{mode_label}.adam_state_dtype", ("float32", "bfloat16")),
         }
+    gp_label = f"{label}.gradient_parking"
+    gp = fields(config.get("gradient_parking", {}), gp_label,
+                ("enabled", "overlap", "min_sequence_length", "chunk_size_mb"))
+    parking = {
+        "enabled": _boolean(gp.get("enabled", False), f"{gp_label}.enabled"),
+        "overlap": _boolean(gp.get("overlap", False), f"{gp_label}.overlap"),
+        "min_sequence_length": integer(gp.get("min_sequence_length", 24576), f"{gp_label}.min_sequence_length"),
+        "chunk_size_mb": integer(gp.get("chunk_size_mb", 16), f"{gp_label}.chunk_size_mb", 1, 256),
+    }
+    if parking["overlap"] and not parking["enabled"]:
+        raise ValueError("gradient_parking.overlap requires gradient_parking.enabled=true")
     accumulation = require(config.get("gradient_accumulation_dtype", "float32"),
                            f"{label}.gradient_accumulation_dtype", ("bfloat16", "float32"))
     if accumulation == "float32" and not modes["gpu"]["keep_fp32_master"]:
@@ -210,6 +221,7 @@ def plan_actor(config, placement):
             "producer_hash_workers_source": hash_source,
         },
         "update_optimization": update_opt,
+        **({"gradient_parking": parking} if parking["enabled"] else {}),
         **({"hot_experts_per_layer": hot} if hot else {}),
         **({"hot_expert_control": True} if control else {}),
         "reclaim_actor_packed_pages": reclaim_packed,
