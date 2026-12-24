@@ -78,19 +78,21 @@ def file_sha256(path):
     return h.hexdigest()
 
 
-def prepare(out, model, parquet, count, seed, max_prompt_tokens):
+def prepare(out, model, parquet, count, seed, max_prompt_tokens, *, enable_thinking=True):
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(model, local_files_only=True)
     rows = ParquetRows(parquet, columns=["prompt", "reward_model", "data_source"])
     def tokenize(prompt):
-        return tok.apply_chat_template(prompt, tokenize=True, add_generation_prompt=True, return_dict=False)
+        return tok.apply_chat_template(prompt, tokenize=True, add_generation_prompt=True, return_dict=False,
+                                       enable_thinking=enable_thinking)
     selected = select_prompts(rows, tokenize, count, seed, max_prompt_tokens)
     if len(selected) != count:
         raise ValueError(f"Need {count} eligible dataset rows, found {len(selected)}")
     write(out/'prompts.json', selected)
     write(out/'prompt-provenance.json', dict(parquet=str(parquet), dataset_rows=len(rows), seed=seed,
           parquet_sha256=file_sha256(parquet), eligible_selected=len(selected),
-          dataset_row_order=[row["dataset_row"] for row in selected], responses='must be generated live'))
+          dataset_row_order=[row["dataset_row"] for row in selected], enable_thinking=enable_thinking,
+          responses='must be generated live'))
 
 
 def score(out, model):
@@ -147,7 +149,9 @@ def score(out, model):
             details.append(dict(uid=uid, **base, overlong_reward=penalty, reward=reward,
                                 response_tokens=len(response), ground_truth=question['ground_truth']))
     reward_end = time.time_ns()
-    adv = outcome_advantages([r['group'] for r in rows], [r['reward'] for r in rows], answers)
+    normalize = recipe.get("norm_adv_by_std_in_grpo", True)
+    adv = outcome_advantages([r['group'] for r in rows], [r['reward'] for r in rows], answers,
+                             normalize_by_std=normalize)
     groups = defaultdict(list)
     for row, value in zip(rows, adv):
         row['advantage'] = value
@@ -161,7 +165,7 @@ def score(out, model):
         mean = math.fsum(r['reward'] for r in group)/answers
         std = math.sqrt(math.fsum((r['reward']-mean)**2 for r in group)/(answers-1))
         for row in group:
-            expected = (row['reward']-mean)/(std+1e-6)
+            expected = (row['reward']-mean)/(std+1e-6 if normalize else 1.)
             max_error = max(max_error, abs(expected-row['advantage']))
         assert abs(math.fsum(r['advantage'] for r in group)) < 1e-5
         if all(r['advantage']==0 for r in group):
@@ -258,10 +262,13 @@ if __name__ == '__main__':
     p.add_argument('--prompt-count', type=int)
     p.add_argument('--seed', type=int)
     p.add_argument('--max-prompt-tokens', type=int)
+    p.add_argument('--disable-thinking', action='store_true')
     args = p.parse_args()
     if args.stage == 'prepare':
-        prepare(args.out,args.model,args.parquet,args.prompt_count,args.seed,args.max_prompt_tokens)
+        prepare(args.out,args.model,args.parquet,args.prompt_count,args.seed,args.max_prompt_tokens,
+                enable_thinking=not args.disable_thinking)
     elif args.stage == 'prepare_multiturn':
-        prepare_multiturn(args.out,args.model,args.parquet,args.prompt_count,args.max_prompt_tokens)
+        prepare_multiturn(args.out,args.model,args.parquet,args.prompt_count,args.max_prompt_tokens,
+                          enable_thinking=not args.disable_thinking)
     else:
         score(args.out,args.model)

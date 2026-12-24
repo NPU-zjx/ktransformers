@@ -20,7 +20,7 @@ from kt_kernel.sft.profiler import collect_kt_sft_profile
 
 from ktrl.configs.recipe import architecture_spec, load_plan
 from ktrl.trainer.cpu_thread_scope import cpu_intraop_threads
-from ktrl.trainer.grpo import clip_options, policy_loss_sum
+from ktrl.trainer.grpo import clip_options, policy_loss_sum, sampling_temperature
 from ktrl.trainer.rollout_correction import correction as correction_terms, freeze_response, loss_terms, rejection_plan
 from ktrl.trainer.gradient_audit import watch_loss_scale, gradient_snapshot, verify_clip, verify_clip_sampled
 from ktrl.trainer.master_adamw import MasterAdamW
@@ -98,12 +98,15 @@ class TokenLogProbs(torch.autograd.Function):
     """Categorical log probabilities with bounded FP32 softmax workspace."""
 
     @staticmethod
-    def forward(ctx, logits, labels):
+    def forward(ctx, logits, labels, temperature=1.0):
         ctx.save_for_backward(logits, labels)
+        ctx.temperature = temperature
         result = torch.empty(labels.shape, device=logits.device, dtype=torch.float32)
         for start in range(0, labels.numel(), 128):
             part = slice(start, start + 128)
             block = logits[part].float()
+            if temperature != 1.0:
+                block = block / temperature
             result[part] = block.gather(1, labels[part, None]).squeeze(1) - block.logsumexp(-1)
         return result
 
@@ -113,11 +116,16 @@ class TokenLogProbs(torch.autograd.Function):
         grad = torch.empty_like(logits)
         for start in range(0, labels.numel(), 128):
             part = slice(start, start + 128)
-            block = -logits[part].float().softmax(-1)
-            # d log p(label) / d logits = one_hot(label) - softmax(logits).
+            block = logits[part].float()
+            if ctx.temperature != 1.0:
+                block = block / ctx.temperature
+            block = -block.softmax(-1)
+            # d log p(label) / d logits = (one_hot(label) - softmax(logits / T)) / T.
             block.scatter_add_(1, labels[part, None], torch.ones_like(derivative[part, None]))
+            if ctx.temperature != 1.0:
+                block = block / ctx.temperature
             grad[part].copy_(block * derivative[part, None])
-        return grad, None
+        return grad, None, None
 
 
 def local_tensor(tensor):
@@ -639,7 +647,7 @@ class Evidence(TrainerCallback):
                 uid=row['uid'];n=len(row['response'])
                 ids=torch.tensor([row['prompt']+row['response']],device=torch.cuda.current_device())
                 logits=model(input_ids=ids,use_cache=False,logits_to_keep=n+1).logits[0,:-1]
-                new=TokenLogProbs.apply(logits,ids[0,-n:]).float().cpu()
+                new=TokenLogProbs.apply(logits,ids[0,-n:],sampling_temperature(self.plan)).float().cpu()
                 old=torch.load(self.out/'old_logp'/f'{uid}.pt',weights_only=True)
                 # In bypass, old is the sampling policy. No separate pre-update Actor pass.
                 delta=(new-old).double()
@@ -728,7 +736,8 @@ class GRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
         if self.lr_scheduler is None:
             from ktrl.trainer.ppo_scheduler import RolloutScheduler
             self.lr_scheduler = RolloutScheduler(optimizer or self.optimizer,
-                self.evidence.plan["actor"]["optimizer_steps_per_rollout"])
+                self.evidence.plan["actor"]["optimizer_steps_per_rollout"],
+                self.evidence.plan["actor"]["warmup_steps"])
         return self.lr_scheduler
 
     def create_optimizer(self,model=None):
@@ -737,6 +746,7 @@ class GRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
             precision = self.evidence.plan['actor']['precision']
             self.optimizer_cls_and_kwargs=(MasterAdamW,dict(lr=self.args.learning_rate,
                 betas=(self.args.adam_beta1,self.args.adam_beta2),eps=self.args.adam_epsilon,
+                weight_decay=self.args.weight_decay,
                 cpu_parameters=getattr(self,'_kt_rank_local_optimizer_parameters',()),
                 gpu_keep_fp32_master=precision['gpu']['keep_fp32_master'],
                 cpu_keep_fp32_master=precision['cpu_expert']['keep_fp32_master'],
@@ -793,7 +803,7 @@ class GRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
                 ids = torch.tensor([row["prompt"] + row["response"]], device=torch.cuda.current_device())
                 def recompute():
                     logits = model(input_ids=ids, use_cache=False, logits_to_keep=n+1).logits[0, :-1]
-                    return TokenLogProbs.apply(logits, ids[0, -n:])
+                    return TokenLogProbs.apply(logits, ids[0, -n:], sampling_temperature(self.evidence.plan))
                 old = freeze_response(row, ids[0, -n:], recompute, self.rollout_correction, self.evidence.event)
                 torch.save(old, folder / f"{uid}.pt")
         model.train()
@@ -830,7 +840,7 @@ class GRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
         old = torch.load(old_path, weights_only=True).to(ids.device).detach()
         def token_logp():
             logits = model(input_ids=ids, use_cache=False, logits_to_keep=n+1).logits[0,:-1]
-            return TokenLogProbs.apply(logits, targets)
+            return TokenLogProbs.apply(logits, targets, sampling_temperature(self.evidence.plan))
         mask = torch.ones_like(targets, dtype=torch.bool)
         weights, mask, denom = loss_terms(self, inputs, old, mask)
         tb = getattr(self, "train_breakdown", None)
@@ -1068,8 +1078,9 @@ def main(config_path, batch_dir, folder, restore_from=None, resume_training=Fals
         kt["kt_expert_checkpoint_path"] = str(restore_from)
     args = TrainingArguments(output_dir=str(folder/"trainer"), per_device_train_batch_size=1,
         gradient_accumulation_steps=plan["gradient_accumulation_steps"], learning_rate=plan["actor"]["learning_rate"],
-        weight_decay=0.01,
-        adam_beta1=0.9,adam_beta2=0.999,adam_epsilon=1e-8,optim="adamw_torch",max_grad_norm=1.0,
+        weight_decay=plan["actor"]["weight_decay"],
+        adam_beta1=plan["actor"]["betas"][0],adam_beta2=plan["actor"]["betas"][1],adam_epsilon=1e-8,
+        optim="adamw_torch",max_grad_norm=plan["actor"]["clip_grad"],
         lr_scheduler_type="constant",max_steps=plan['optimizer_schedule_steps'],logging_steps=1,save_strategy="steps",save_steps=1,report_to="none",
         dataloader_num_workers=0, dataloader_pin_memory=False,remove_unused_columns=False,
         accelerator_config={'gradient_accumulation_kwargs':{'sync_each_batch':True}},

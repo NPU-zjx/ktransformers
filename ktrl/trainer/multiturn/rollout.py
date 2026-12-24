@@ -412,7 +412,10 @@ def run_multiturn_rollout_and_score(
         )
 
     t_adv0 = time.time_ns()
-    adv = outcome_advantages([r["group"] for r in episodes], [r["reward"] for r in episodes], answers)
+    normalize = plan["algorithm_params"]["norm_adv_by_std_in_grpo"]
+    adv = outcome_advantages(
+        [r["group"] for r in episodes], [r["reward"] for r in episodes], answers, normalize_by_std=normalize
+    )
     rows: list[dict[str, Any]] = []
     details: list[dict[str, Any]] = []
     groups = defaultdict(list)
@@ -460,7 +463,7 @@ def run_multiturn_rollout_and_score(
         mean = math.fsum(r["reward"] for r in grp) / answers
         std = math.sqrt(math.fsum((r["reward"] - mean) ** 2 for r in grp) / (answers - 1))
         for r in grp:
-            expected = (r["reward"] - mean) / (std + 1e-6)
+            expected = (r["reward"] - mean) / (std + 1e-6 if normalize else 1.0)
             max_error = max(max_error, abs(expected - r["advantage"]))
         assert abs(math.fsum(r["advantage"] for r in grp)) < 1e-5
         if all(r["advantage"] == 0 for r in grp):

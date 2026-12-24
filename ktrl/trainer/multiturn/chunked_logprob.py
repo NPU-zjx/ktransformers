@@ -25,6 +25,7 @@ class ChunkedLinearTokenLogProbs(torch.autograd.Function):
         labels: torch.Tensor,
         chunk_size: int,
         weight_grad_scale: float,
+        temperature: float = 1.0,
     ):
         if hidden.ndim != 2 or weight.ndim != 2 or labels.ndim != 1:
             raise ValueError(
@@ -38,6 +39,7 @@ class ChunkedLinearTokenLogProbs(torch.autograd.Function):
         ctx.save_for_backward(hidden, weight, labels)
         ctx.chunk_size = chunk_size
         ctx.weight_grad_scale = float(weight_grad_scale)
+        ctx.temperature = temperature
         t_len = labels.shape[0]
         result = torch.empty((t_len,), device=hidden.device, dtype=torch.float32)
         for start in range(0, t_len, chunk_size):
@@ -49,6 +51,8 @@ class ChunkedLinearTokenLogProbs(torch.autograd.Function):
             for s0 in range(0, end - start, 128):
                 s1 = min(s0 + 128, end - start)
                 blk = logits_chunk[s0:s1].float()
+                if temperature != 1.0:
+                    blk = blk / temperature
                 sub_res[s0:s1] = blk.gather(1, lbl_chunk[s0:s1, None]).squeeze(1) - blk.logsumexp(-1)
             del logits_chunk
         return result
@@ -81,8 +85,13 @@ class ChunkedLinearTokenLogProbs(torch.autograd.Function):
                 if not torch.any(d_sub != 0):
                     d_logits[s0:s1].zero_()
                     continue
-                blk = -logits_chunk[s0:s1].float().softmax(-1)
+                blk = logits_chunk[s0:s1].float()
+                if ctx.temperature != 1.0:
+                    blk = blk / ctx.temperature
+                blk = -blk.softmax(-1)
                 blk.scatter_add_(1, lbl_chunk[s0:s1, None], torch.ones_like(d_sub[:, None], dtype=torch.float32))
+                if ctx.temperature != 1.0:
+                    blk = blk / ctx.temperature
                 d_logits[s0:s1].copy_(blk * d_sub[:, None].float())
             del logits_chunk
             if need_h:
@@ -96,7 +105,7 @@ class ChunkedLinearTokenLogProbs(torch.autograd.Function):
                 grad_weight.mul_(weight_grad_scale)
             if grad_weight.dtype != weight.dtype:
                 grad_weight = grad_weight.to(weight.dtype)
-        return grad_hidden, grad_weight, None, None, None
+        return grad_hidden, grad_weight, None, None, None, None
 
 
 def _resolve_norm_and_lm_head(model):
@@ -115,6 +124,7 @@ def compute_chunked_response_logprobs(
     response_length: int,
     *,
     chunk_size: int = 2048,
+    temperature: float = 1.0,
 ) -> torch.Tensor:
     """Compute log p(target_t | prefix) for the last `response_length` tokens without full logits."""
     if input_ids.ndim != 2 or input_ids.shape[0] != 1:
@@ -155,7 +165,9 @@ def compute_chunked_response_logprobs(
     else:
         w_eff = w.to(h_resp.dtype) if w.dtype != h_resp.dtype else w
 
-    logp = ChunkedLinearTokenLogProbs.apply(h_resp, w_eff, targets, int(chunk_size), weight_grad_scale)
+    logp = ChunkedLinearTokenLogProbs.apply(
+        h_resp, w_eff, targets, int(chunk_size), weight_grad_scale, float(temperature)
+    )
     if torch.is_grad_enabled() and hasattr(out, "logits") and out.logits.requires_grad:
         # Keep root module output in the autograd graph so FSDP2 root pre-backward
         # all-gather fires for model.norm / embed_tokens before their backward runs.

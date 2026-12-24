@@ -14,6 +14,29 @@ python3 -B -m ktrl run --config examples/ktrl/qwen36_35b_grpo.yaml --dry-run
 
 actor.ppo_mini_batch_size 默认等于 prompts_per_step，ppo_epochs 默认1。若8题×4答、mini=4、epochs=2，则每轮4次优化器更新，8rank下GAS应为2；若mini=8、epochs=2，则每轮2次更新，GAS仍为4。不要把GAS当作优化器更新次数。
 
+## 采样、优势与优化器参数
+
+以下字段单轮和多轮均生效，省略时取这里的默认值。非法值在 dry-run 阶段报错。
+
+```yaml
+algorithm:
+  norm_adv_by_std_in_grpo: true  # false 只减组内均值，不除以标准差
+actor_rollout_ref:
+  rollout:
+    temperature: 1.0  # 必须大于 0，Actor 用同一温度计算 logp
+    top_p: 1.0
+    top_k: -1  # -1 关闭
+    enable_thinking: true  # 传给 tokenizer 的聊天模板
+  actor:
+    weight_decay: 0.01
+    betas: [0.9, 0.999]
+    clip_grad: 1.0  # 必须大于 0
+    warmup_steps: 0
+```
+
+- `warmup_steps` 按 rollout 轮数计。设为 N 时，第 k 轮（从 0 计）的学习率系数为 (k+1)/(N+1)，第 N 轮起为 1。veRL 的首轮系数为 0，KTRL 要求每次发布的策略有变化，因此首轮取非零值。
+- `top_p` 小于 1 或启用 `top_k` 时，Actor 仍按完整词表归一化计算 logp，与截断后的采样分布不同。
+
 ## 长时间驻留的多卡 Rollout
 
 多次发布权重会反复捕获 CUDA Graph。部分 SGLang 版本的 custom all-reduce 会持续注册图内地址，最终可能报 `Rank data buffer is overflowed`。长训时建议在已有的 `rollout` 下加入这一项。

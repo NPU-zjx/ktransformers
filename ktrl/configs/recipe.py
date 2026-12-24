@@ -427,8 +427,15 @@ def load_plan(config_path, *, steps=None, profiling=None):
             raise ValueError("rollout.piecewise_cuda_graph_tokens must be a nonempty list of positive integers")
         sargs["piecewise_cuda_graph_tokens"] = list(pt)
     rollout["temperature"] = _finite_nonneg(rollout_extra.get("temperature", 1.0), "rollout.temperature")
-    rollout["top_p"] = float(rollout_extra.get("top_p", 1.0))
-    rollout["top_k"] = int(rollout_extra.get("top_k", -1))
+    if rollout["temperature"] == 0:
+        raise ValueError("rollout.temperature must be positive; greedy rollout has no policy gradient")
+    rollout["top_p"] = _finite_nonneg(rollout_extra.get("top_p", 1.0), "rollout.top_p")
+    if not 0 < rollout["top_p"] <= 1:
+        raise ValueError("rollout.top_p must be in (0, 1]")
+    top_k = rollout_extra.get("top_k", -1)
+    if type(top_k) is not int or (top_k != -1 and top_k < 1):
+        raise ValueError("rollout.top_k must be -1 (disabled) or a positive integer")
+    rollout["top_k"] = top_k
     enable_thinking = rollout_extra.get("enable_thinking", True)
     if type(enable_thinking) is not bool:
         raise ValueError("rollout.enable_thinking must be boolean")
@@ -457,6 +464,9 @@ def load_plan(config_path, *, steps=None, profiling=None):
         raise ValueError(f"actor.betas must be a 2-element list in [0, 1), got {betas!r}")
     actor["betas"] = [float(betas[0]), float(betas[1])]
     actor["clip_grad"] = _finite_nonneg(actor_extra.get("clip_grad", 1.0), "actor.clip_grad")
+    if actor["clip_grad"] == 0:
+        # Trainer skips clipping at zero, and the Actor needs the gradient norm it returns.
+        raise ValueError("actor.clip_grad must be positive; use a large value to make clipping inactive")
     actor["lr_scheduler_type"] = require(actor_extra.get("lr_scheduler_type", "constant"), "actor.lr_scheduler_type", ("constant",))
     actor["warmup_steps"] = integer(actor_extra.get("warmup_steps", 0), "actor.warmup_steps", 0)
     if "logprob_chunk_size" in actor_extra and actor_extra["logprob_chunk_size"] is not None:

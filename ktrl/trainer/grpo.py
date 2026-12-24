@@ -4,8 +4,8 @@ from collections import defaultdict
 import math
 
 
-def outcome_advantages(groups, rewards, group_size, epsilon=1e-6):
-    """Normalize by each prompt's sample standard deviation, preserving row order."""
+def outcome_advantages(groups, rewards, group_size, epsilon=1e-6, *, normalize_by_std=True):
+    """Center rewards per prompt, optionally scale by the sample std, preserving row order."""
     if len(groups) != len(rewards) or not groups or group_size < 2:
         raise ValueError("expected aligned responses and at least two answers per prompt")
     members = defaultdict(list)
@@ -19,8 +19,9 @@ def outcome_advantages(groups, rewards, group_size, epsilon=1e-6):
             raise ValueError(f"expected {group_size} answers, got {len(indices)}")
         mean = math.fsum(rewards[i] for i in indices) / group_size
         variance = math.fsum((rewards[i] - mean) ** 2 for i in indices) / (group_size - 1)
+        scale = math.sqrt(variance) + epsilon if normalize_by_std else 1.0
         for i in indices:
-            advantages[i] = (rewards[i] - mean) / (math.sqrt(variance) + epsilon)
+            advantages[i] = (rewards[i] - mean) / scale
     return advantages
 
 
@@ -45,6 +46,11 @@ def token_tis_weights(old_logp, rollout_logp, threshold):
     if not torch.isfinite(log_ratio).all():
         raise ValueError("token TIS requires finite log probabilities")
     return log_ratio.clamp(-20, 20).exp().clamp(max=threshold)
+
+
+def sampling_temperature(plan):
+    """The Actor must score tokens under the same tempered policy that sampled them."""
+    return float(plan.get("rollout", {}).get("temperature", 1.0))
 
 
 def clip_options(plan):

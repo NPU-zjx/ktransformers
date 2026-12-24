@@ -12,7 +12,7 @@ from transformers import Trainer,TrainerCallback,TrainingArguments
 from torch.distributed.fsdp import MixedPrecisionPolicy
 from kt_kernel.sft import get_kt_named_trainable_params
 from ktrl.configs.recipe import architecture_spec, load_plan
-from ktrl.trainer.grpo import policy_loss_sum
+from ktrl.trainer.grpo import policy_loss_sum, sampling_temperature
 from .actor_update import TokenLogProbs
 from . import checkpoint_context
 from .gradient_accumulation import GradientAccumulationTrainerMixin
@@ -158,7 +158,7 @@ def main(config,rows_file,out,backend,trace=False,fp32_expert_accum=False,no_che
             if rank==0:
                 (out/'accepted.json').write_text(json.dumps(dict(backend=backend,optimizer_updates=0,
                     response_tokens=n,prompt_tokens=len(row['prompt']),advantage=1,world=dist.get_world_size(),
-                    gradient_checkpointing=gpu_recompute,
+                    gradient_checkpointing=gpu_recompute,temperature=sampling_temperature(plan),
                     diagnostic_forward_replay=str(replay_mlp_from) if replay_mlp_from else None,
                     gpu_expert_accumulation='float32' if fp32_expert_accum else 'native')))
             raise Captured()
@@ -167,7 +167,7 @@ def main(config,rows_file,out,backend,trace=False,fp32_expert_accum=False,no_che
         def compute_loss(self,model,inputs,**kwargs):
             ids=inputs['input_ids']
             logits=model(input_ids=ids,use_cache=False,logits_to_keep=n+1).logits[0,:-1]
-            logp=TokenLogProbs.apply(logits,ids[0,-n:])
+            logp=TokenLogProbs.apply(logits,ids[0,-n:],sampling_temperature(plan))
             if trace and rank==0:torch.save(logp.detach().cpu(),out/'logp.pt')
             return policy_loss_sum(logp,logp.detach(),torch.tensor(1.,device=logp.device),torch.ones_like(logp,dtype=torch.bool))/n
 

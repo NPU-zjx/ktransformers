@@ -29,7 +29,7 @@ from kt_kernel.sft import get_kt_named_trainable_params, get_kt_rank_local_param
 
 from ktrl.configs.recipe import architecture_spec, load_plan
 from ktrl.trainer.cpu_thread_scope import cpu_intraop_threads
-from ktrl.trainer.grpo import policy_loss_sum
+from ktrl.trainer.grpo import policy_loss_sum, sampling_temperature
 from ktrl.trainer.rollout_correction import freeze_response, loss_terms, rejection_plan
 from ktrl.trainer.master_adamw import MasterAdamW
 from ktrl.trainer.multiturn.chunked_logprob import compute_chunked_response_logprobs
@@ -567,6 +567,7 @@ class MultiturnGRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
             self.lr_scheduler = RolloutScheduler(
                 optimizer or self.optimizer,
                 self.evidence.plan["actor"]["optimizer_steps_per_rollout"],
+                self.evidence.plan["actor"]["warmup_steps"],
             )
         return self.lr_scheduler
 
@@ -600,7 +601,9 @@ class MultiturnGRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
 
     def _compute_logp(self, model, ids: torch.Tensor, n: int) -> torch.Tensor:
         chunk_size = int(self.evidence.plan["actor"].get("logprob_chunk_size") or 2048)
-        return compute_chunked_response_logprobs(model, ids, n, chunk_size=chunk_size)
+        return compute_chunked_response_logprobs(
+            model, ids, n, chunk_size=chunk_size, temperature=sampling_temperature(self.evidence.plan)
+        )
 
     def freeze_old_logp(self, model):
         folder = self.evidence.out / "old_logp"
