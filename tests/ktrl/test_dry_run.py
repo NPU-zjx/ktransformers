@@ -55,7 +55,8 @@ class DryRunTest(unittest.TestCase):
 
     def test_gradient_parking(self):
         actor = self.config["actor_rollout_ref"]["actor"]
-        for value in (None, {}, {"enabled": False}, {"enabled": True}, {"enabled": True, "overlap": True}):
+        for value in (None, {}, {"enabled": False}, {"enabled": True},
+                      {"enabled": True, "overlap": False}, {"enabled": True, "min_sequence_length": 24576}):
             with self.subTest(value=value):
                 if value is not None:
                     actor["gradient_parking"] = value
@@ -64,8 +65,8 @@ class DryRunTest(unittest.TestCase):
                 planned = json.loads(result.stdout)["actor"]
                 if value and value.get("enabled"):
                     self.assertEqual(planned["gradient_parking"], dict(
-                        enabled=True, overlap=value.get("overlap", False), min_sequence_length=24576,
-                        chunk_size_mb=16))
+                        enabled=True, overlap=value.get("overlap", True),
+                        min_sequence_length=value.get("min_sequence_length", 1), chunk_size_mb=16))
                 else:
                     self.assertNotIn("gradient_parking", planned)
         for value in ({"enabled": "true"}, {"overlap": True}, {"enabled": True, "overlap": 1},

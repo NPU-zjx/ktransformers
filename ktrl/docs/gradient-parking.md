@@ -2,23 +2,28 @@
 
 Use this option when a long input fits as the first microbatch, but runs out
 of GPU memory after previous microbatches have left reduced gradients on CUDA.
-The default is disabled. No changes to existing recipes are required.
+Parking is disabled by default. Setting `enabled: true` alone parks before every
+microbatch that has accumulated gradients, with overlapped copies.
 
 ```yaml
 actor_rollout_ref:
   actor:
     gradient_parking:
       enabled: true
-      overlap: true
-      min_sequence_length: 24576
-      chunk_size_mb: 16
+      # Defaults once enabled:
+      # overlap: true
+      # min_sequence_length: 1
+      # chunk_size_mb: 16
 ```
 
-- `enabled` and `overlap` default to `false`. Enable both for asynchronous
-  copies, or enable only parking for a synchronous control.
+- `enabled` defaults to `false`. `overlap` follows `enabled`, so copies are
+  asynchronous unless `overlap: false` selects the synchronous control.
+  `overlap: true` without `enabled: true` is rejected.
 - Length is the local `input_ids.shape[-1]`, including any padding, independent
   of the number of tokens included in the loss. The threshold is inclusive and
-  defaults to 24,576. Use 1 to exercise the path in short tests.
+  defaults to 1, which covers every microbatch. A higher threshold saves copies
+  but leaves accumulated gradients on CUDA for shorter inputs, which can then
+  run out of memory themselves.
 - `chunk_size_mb` sets the return transfer chunk in MiB (1–256, default 16).
   Overlap uses two CUDA staging buffers. Budget host RAM for one local gradient
   shard set per active rank, plus allocator overhead. Pinned memory may stay

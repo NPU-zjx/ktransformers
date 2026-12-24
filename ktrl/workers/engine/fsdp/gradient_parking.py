@@ -98,7 +98,12 @@ class GradientParking:
                 elif next_long:
                     for p in params:
                         stack.callback(p.register_post_accumulate_grad_hook(self._prefetch).remove)
-            loss = step(model, inputs, num_items)
+            try:
+                loss = step(model, inputs, num_items)
+            except BaseException:
+                # A failed backward may already have queued a partial snapshot.
+                self.prefetched.clear()
+                raise
         if total:
             tail = perf_counter()
             streamed = merge.count

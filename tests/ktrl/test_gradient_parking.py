@@ -112,6 +112,39 @@ class TestShards(unittest.TestCase):
             self.assertEqual(trainer.events[-1]["shards"], 2)
             self.assertFalse(parking.prefetched)
 
+    def test_failed_backward_discards_prefetched_shards(self):
+        from ktrl.workers.engine.fsdp.gradient_parking import GradientParking
+
+        model = torch.nn.Linear(16, 16, device="cuda")
+        cfg = Trainer(torch.float32, "overlap").evidence.plan["actor"]["gradient_parking"]
+        parking = GradientParking(cfg)
+        batch = {"input_ids": torch.zeros(1, 4)}
+        def event(*args, **kwargs):
+            pass
+
+        failure = RuntimeError("injected after first prefetch")
+
+        def fail(model, inputs, num_items):
+            model.weight.sum().backward()
+            self.assertIn(model.weight, parking.prefetched)
+            raise failure
+
+        with self.assertRaises(RuntimeError) as caught:
+            parking.run(fail, model, batch, None, event, next_long=True)
+        self.assertIs(caught.exception, failure)
+        self.assertFalse(parking.prefetched)
+        for p in model.parameters():
+            self.assertFalse(p._post_accumulate_grad_hooks)
+
+        # Discard the failed step. A fresh accumulation must not see its data.
+        model.zero_grad(set_to_none=True)
+
+        def backward(model, inputs, num_items):
+            (model.weight.sum() * 3).backward()
+
+        parking.run(backward, model, {"input_ids": torch.zeros(1, 8)}, None, event)
+        self.assertTrue(torch.equal(model.weight.grad, torch.full_like(model.weight, 3)))
+
     def test_different_thresholds_per_rank(self):
         # One rank parks, another bypasses. The collective order must not change.
         from torch.distributed.fsdp import fully_shard

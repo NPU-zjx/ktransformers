@@ -197,10 +197,12 @@ def plan_actor(config, placement):
     gp_label = f"{label}.gradient_parking"
     gp = fields(config.get("gradient_parking", {}), gp_label,
                 ("enabled", "overlap", "min_sequence_length", "chunk_size_mb"))
+    parking_enabled = _boolean(gp.get("enabled", False), f"{gp_label}.enabled")
     parking = {
-        "enabled": _boolean(gp.get("enabled", False), f"{gp_label}.enabled"),
-        "overlap": _boolean(gp.get("overlap", False), f"{gp_label}.overlap"),
-        "min_sequence_length": integer(gp.get("min_sequence_length", 24576), f"{gp_label}.min_sequence_length"),
+        "enabled": parking_enabled,
+        # Enabling parking selects overlapped copies on every microbatch.
+        "overlap": _boolean(gp.get("overlap", parking_enabled), f"{gp_label}.overlap"),
+        "min_sequence_length": integer(gp.get("min_sequence_length", 1), f"{gp_label}.min_sequence_length"),
         "chunk_size_mb": integer(gp.get("chunk_size_mb", 16), f"{gp_label}.chunk_size_mb", 1, 256),
     }
     if parking["overlap"] and not parking["enabled"]:
