@@ -3,42 +3,28 @@
 import argparse
 import json
 import os
+import shutil
 import time
-from datetime import timedelta
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
 from ktrl.trainer.resume import verify_actor_resume
-import transformers
-from transformers import TrainerCallback, TrainingArguments
-from kt_kernel.sft import get_kt_named_trainable_params, get_kt_rank_local_parameter_names
+from kt_kernel.sft import get_kt_rank_local_parameter_names
 from kt_kernel.sft.profiler import collect_kt_sft_profile
 
-from ktrl.configs.recipe import architecture_spec, load_plan
+from ktrl.configs.recipe import load_plan
 from ktrl.trainer.cpu_thread_scope import cpu_intraop_threads
 from ktrl.trainer.grpo import clip_options, policy_loss_sum, sampling_temperature
 from ktrl.trainer.rollout_correction import correction as correction_terms
 from ktrl.workers.engine.fsdp.diagnostics.gradient_audit import watch_loss_scale, gradient_snapshot, verify_clip, verify_clip_sampled
 from ktrl.workers.engine.fsdp.diagnostics.update_profile import UpdateStepProfiler
-from . import checkpoint_context
-from .actor_batch import FixedRows, collate, validate_rows
+from .actor_batch import FixedRows  # Not used here: replay scripts outside this repository import it from this module.
+from .actor_rounds import ResidentCallback, packed_page_mode
+from .actor_setup import build_trainer, first_round, init_distributed, load_model, training_arguments
 from .actor_trainer import BaseGRPOTrainer, save
-from .cpu_residency import (
-    transition_bf16_compute,
-    transition_gradients,
-    transition_packed_pool,
-    transition_packed_weights,
-    verify_packed_weight_allocator,
-)
-from ktrl.weights.nonexpert_shm import cleanup_nonexpert_shm
-from ktrl.weights.projection_stream import (
-    cancel_projection_export,
-    get_projection_server_nonce,
-    wait_projection_export,
-)
 from .logprob import TokenLogProbs
-from .residency import GPUStateParking, local_tensor, release_cuda_gradients, release_unused_router_weights
+from .residency import local_tensor
 from .diagnostics.train_breakdown import TrainBreakdownProfiler
 
 
@@ -63,23 +49,16 @@ def validate_loss_math(device):
     assert x.grad[~mask].count_nonzero().item() == 0
 
 
-class Evidence(TrainerCallback):
+class Evidence(ResidentCallback):
+    """Single-turn rounds: strict controller messages plus parameter samples, probes and restore proofs."""
+    save_on_exit = True
+
     def __init__(self, folder, dataset, start_step=0):
-        self.out, self.data = folder, dataset
-        self.start_step, self.target_step = start_step, start_step+1
-        self.rank = dist.get_rank()
-        self.trainer = None
+        super().__init__(folder, dataset, start_step)
         self.samples = []
         self.probe_before = None
-        self.resident_rounds = None
         self.previous_records = None
-        self._last_released_step = start_step
-
-    def event(self, phase, **fields):
-        item = dict(phase=phase, rank=self.rank, time_unix_ns=time.time_ns(), monotonic_ns=time.monotonic_ns(),
-                    allocated=torch.cuda.memory_allocated(), reserved=torch.cuda.memory_reserved(), **fields)
-        with (self.out / f"events-rank{self.rank}.jsonl").open("a") as f:
-            f.write(json.dumps(item, allow_nan=False) + "\n")
+        self.round_checked = False
 
     def probe(self, model):
         ids = torch.tensor([self.data.rows[0]["prompt"]], device=torch.cuda.current_device())
@@ -93,22 +72,8 @@ class Evidence(TrainerCallback):
 
     def on_train_begin(self, args, state, control, model, optimizer, **kwargs):
         trainer = self.trainer
-        assert trainer.is_kt_enabled and trainer.accelerator.is_fsdp2 and trainer.accelerator.gradient_accumulation_steps == 1
-        owned = list(get_kt_named_trainable_params(model))
-        storage_mode = self.plan["actor"]["kt_config"].get("kt_full_weight_storage", "legacy")
-        expected_cpu_ndim = 1 if storage_mode == "packed" else 3
-        cpu = [(n, p) for n, p in owned if p.device.type == "cpu" and p.ndim == expected_cpu_ndim]
-        self.cpu_parameters = cpu
-        if state.global_step != self.start_step:
-            raise ValueError("Actor global step differs from expected start step")
-        expert_layers = len(model._kt_wrappers)
-        assert expert_layers and len(cpu) == (3 * expert_layers if self.rank == 0 else 0), (self.rank, len(cpu))
-        shards = [(n, p) for n, p in model.named_parameters() if hasattr(p, "to_local")]
-        assert all(p.dtype == getattr(torch, self.plan['actor']['gpu_shard_dtype']) for _, p in shards if p.requires_grad)
-        policy=trainer.accelerator.state.fsdp_plugin.mixed_precision_policy
-        expected_reduce = getattr(torch, self.plan['actor']['mixed_precision_policy']['reduce_dtype'])
-        assert policy.param_dtype==torch.bfloat16 and policy.reduce_dtype==expected_reduce
-        assert shards
+        owned, shards = self.check_model(model, state)
+        cpu = self.cpu_parameters
         placeholders = list(get_kt_rank_local_parameter_names(model))
         params = dict(model.named_parameters())
         for n in placeholders:
@@ -145,15 +110,14 @@ class Evidence(TrainerCallback):
         trainer.freeze_old_logp(model)
 
     def on_step_begin(self, args, state, control, **kwargs):
+        super().on_step_begin(args, state, control, **kwargs)
         self.trainer.scale_checks = 0
         self.trainer.clip_audit_passed = False
         self.trainer.clip_contract_verified = False
         self.trainer.clip_audit_mode = None
         self.trainer.clip_full_audit_performed = False
-        self.trainer.step_seen = []
         if getattr(self.trainer, "update_profiler", None) is not None:
             self.trainer.update_profiler.reset()
-        control.should_save = False
 
     def on_pre_optimizer_step(self, args, state, control, optimizer, **kwargs):
         pre_t0 = time.perf_counter_ns()
@@ -272,60 +236,41 @@ class Evidence(TrainerCallback):
             )
             self._optimizer_start_ns = None
 
-    def _handle_post_publication_release(self, model, trainer):
-        """Wait for versioned post-publication release signal, close ProjectionServer, retire/noop BF16, and ACK."""
-        current_round = self.out.parent
-        run_root = current_round.parent
-        next_round = run_root / f"round-{self.round_index + 1:02d}"
-        release_path = current_round / f"actor-release-compute-v{self.target_step}.json"
-        stop_path = run_root / "actor-stop.json"
-        ready_path = next_round / "actor-ready.json"
-        deadline = time.monotonic() + 21600
-        while not release_path.is_file():
-            if stop_path.is_file():
-                stop_info = json.loads(stop_path.read_text())
-                if stop_info.get("step") != self.round_index:
-                    raise RuntimeError(
-                        f"Controller stop refers to a different Actor step: {stop_info} vs round {self.round_index}"
-                    )
-                if dist.get_rank() == 0 and getattr(self, "projection_checkpoint", None) is not None:
-                    cancel_projection_export(self.projection_checkpoint)
-                    cleanup_nonexpert_shm(self.projection_checkpoint)
-                self.projection_checkpoint = None
-                dist.barrier()
-                self.event("actor_stopped_before_release", round_step=self.round_index, stop=stop_info)
-                return "stop"
-            if ready_path.is_file():
-                if dist.get_rank() == 0 and getattr(self, "projection_checkpoint", None) is not None:
-                    cancel_projection_export(self.projection_checkpoint)
-                    cleanup_nonexpert_shm(self.projection_checkpoint)
-                self.projection_checkpoint = None
-                raise RuntimeError(
-                    f"Protocol violation: {ready_path} arrived before post-publication release {release_path}"
-                )
-            if time.monotonic() >= deadline:
-                if dist.get_rank() == 0 and getattr(self, "projection_checkpoint", None) is not None:
-                    cancel_projection_export(self.projection_checkpoint)
-                    cleanup_nonexpert_shm(self.projection_checkpoint)
-                self.projection_checkpoint = None
-                raise TimeoutError(f"Timed out waiting for post-publication release request {release_path}")
-            time.sleep(0.05)
+    def on_step_end(self, args, state, control, model, **kwargs):
+        snapshot = self.out / "optimizer-steps" / f"step-{state.global_step}"
+        snapshot.mkdir(parents=True, exist_ok=True)
+        for name in ("update", "preoptimizer", "joint-clip"):
+            shutil.copyfile(self.out / f"{name}-rank{self.rank}.json",
+                            snapshot / f"{name}-rank{self.rank}.json")
+        self.event("optimizer_step_verified", optimizer_step=state.global_step,
+                   rollout_round=self.round_index)
+        return super().on_step_end(args, state, control, model, **kwargs)
 
-        req = json.loads(release_path.read_text())
-        all_reqs = [None] * dist.get_world_size()
-        dist.all_gather_object(all_reqs, req)
-        if any(item != req for item in all_reqs):
-            raise RuntimeError(f"Post-publication release request differed across ranks: {all_reqs}")
+    def detail(self, phase, **fields):
+        self.event(phase, **fields)
 
-        expected_action = "retire" if self.plan["actor"]["retire_actor_bf16_compute_copy"] else "noop"
-        if (req.get("round_step") != self.round_index
-                or req.get("actor_step") != self.target_step
-                or req.get("policy_version") != f"v{self.target_step}"
-                or req.get("action") != expected_action
-                or not isinstance(req.get("publication_nonce"), str) or not req["publication_nonce"]
-                or not isinstance(req.get("manifest_sha256"), str) or len(req["manifest_sha256"]) != 64):
+    def check_stop(self, stop):
+        if stop.get("step") != self.round_index:
+            raise RuntimeError(f"Controller stop refers to a different Actor step: {stop} vs round {self.round_index}")
+
+    def check_ready(self, ready):
+        if ready["step"] != self.round_index + 1:
+            raise RuntimeError(f"Controller released the wrong Actor step: {ready} after round {self.round_index}")
+
+    def check_release(self, request, action):
+        requests = [None] * dist.get_world_size()
+        dist.all_gather_object(requests, request)
+        if any(item != request for item in requests):
+            raise RuntimeError(f"Post-publication release request differed across ranks: {requests}")
+        nonce, manifest = request.get("publication_nonce"), request.get("manifest_sha256")
+        if (request.get("round_step") != self.round_index
+                or request.get("actor_step") != self.target_step
+                or request.get("policy_version") != f"v{self.target_step}"
+                or request.get("action") != action
+                or not isinstance(nonce, str) or not nonce
+                or not isinstance(manifest, str) or len(manifest) != 64):
             raise RuntimeError(
-                f"Invalid post-publication release request for round {self.round_index} / v{self.target_step}: {req}"
+                f"Invalid post-publication release request for round {self.round_index} / v{self.target_step}: {request}"
             )
         if self.target_step <= self._last_released_step:
             raise RuntimeError(
@@ -333,208 +278,17 @@ class Evidence(TrainerCallback):
                 f"(last_released={self._last_released_step})"
             )
 
-        proj_error = [None]
-        if dist.get_rank() == 0 and getattr(self, "projection_checkpoint", None) is not None:
-            try:
-                expected_nonce = get_projection_server_nonce(self.projection_checkpoint)
-                if expected_nonce is not None and req["publication_nonce"] != expected_nonce:
-                    cancel_projection_export(self.projection_checkpoint)
-                    cleanup_nonexpert_shm(self.projection_checkpoint)
-                    raise RuntimeError(
-                        f"Publication nonce mismatch: request={req['publication_nonce']!r} vs "
-                        f"server={expected_nonce!r}"
-                    )
-                wait_projection_export(self.projection_checkpoint)
-                cleanup_nonexpert_shm(self.projection_checkpoint)
-            except BaseException as exc:
-                cancel_projection_export(getattr(self, "projection_checkpoint", None))
-                cleanup_nonexpert_shm(getattr(self, "projection_checkpoint", None))
-                proj_error[0] = repr(exc)
-        # Clear on ALL ranks so Round-2 entry never diverges on dist.barrier() across ranks.
-        self.projection_checkpoint = None
-        dist.broadcast_object_list(proj_error, src=0)
-        if proj_error[0] is not None:
-            raise RuntimeError(f"Projection publication close failed before release: {proj_error[0]}")
-        dist.barrier()
+    def packed_weights_retired(self, result):
+        save(self.out / f"actor-packed-retired-rank{self.rank}.json", result)
+        self.event("cpu_packed_retired", **{key: result[key] for key in ("layers", "logical_bytes", "mapped_bytes", "seconds")})
 
-        if expected_action == "retire":
-            storage_mode = self.plan["actor"]["kt_config"].get("kt_full_weight_storage", "legacy")
-            if storage_mode == "packed":
-                expect_mode = "mmap_slab" if self.plan["actor"]["reclaim_actor_packed_pages"] else "legacy"
-                release_result = transition_packed_pool(
-                    model, trainer.optimizer, resume=False, expect_mode=expect_mode
-                )
-            else:
-                release_result = transition_bf16_compute(model, trainer.optimizer, resume=False)
-            self.event("cpu_bf16_compute_retired", **release_result)
-        else:
-            dist.barrier()
-            release_result = dict(
-                action="noop",
-                layers=0,
-                retired_storage_bytes=0,
-                restored_storage_bytes=0,
-                post_storage_bytes=None,
-                seconds=0.0,
-            )
-            self.event(
-                "cpu_bf16_compute_release_noop",
-                policy_version=req["policy_version"],
-                publication_nonce=req["publication_nonce"],
-            )
+    def check_round(self, model):
+        self.check_postforward(model)
+        self.check_update_direction(model)
+        self.round_checked = True
 
-        ack = dict(
-            status="ok",
-            rank=self.rank,
-            pid=os.getpid(),
-            run_id=req.get("run_id"),
-            batch=req.get("batch"),
-            round_step=self.round_index,
-            actor_step=self.target_step,
-            policy_version=f"v{self.target_step}",
-            publication_nonce=req["publication_nonce"],
-            manifest_sha256=req["manifest_sha256"],
-            action=expected_action,
-            retired_layers=int(release_result["layers"]),
-            retired_storage_bytes=int(release_result["retired_storage_bytes"]),
-            post_storage_bytes=release_result["post_storage_bytes"],
-            seconds=float(release_result["seconds"]),
-            time_unix_ns=time.time_ns(),
-        )
-        save(self.out / f"release-compute-ack-v{self.target_step}-rank{self.rank}.json", ack)
-        self._last_released_step = self.target_step
-        dist.barrier()
-        return "released"
-
-    def on_step_end(self, args, state, control, model, **kwargs):
-        assert self.start_step < state.global_step <= self.target_step
-        snapshot = self.out / "optimizer-steps" / f"step-{state.global_step}"
-        snapshot.mkdir(parents=True, exist_ok=True)
-        import shutil
-        for name in ("update", "preoptimizer", "joint-clip"):
-            shutil.copyfile(self.out / f"{name}-rank{self.rank}.json",
-                            snapshot / f"{name}-rank{self.rank}.json")
-        self.event("optimizer_step_verified", optimizer_step=state.global_step,
-                   rollout_round=self.round_index)
-        released = release_cuda_gradients(self.trainer.optimizer)
-        self.event("cuda_gradients_released", bytes=released, optimizer_step=state.global_step)
-        control.should_save = False
-        if state.global_step < self.target_step:
-            return control
-        if self.resident_rounds:
-            trainer = self.trainer
-            control.should_save = False
-            trainer.args.output_dir = str(self.out / "trainer")
-            full = bool(self.plan["save_freq"] and self.round_index % self.plan["save_freq"] == 0)
-            trainer.args.save_only_model = not full
-            checks_complete = False
-            if self.plan['actor']['retire_cpu_gradients_during_rollout']:
-                self.check_postforward(model)
-                self.check_update_direction(model)
-                checks_complete = True
-                retired = transition_gradients(model, resume=False)
-                self.event('cpu_gradients_retired', **retired)
-            trainer._save_checkpoint(model, None)
-            finish_round(trainer, self, model, model_only=not full, synchronize=True,
-                         checks_complete=checks_complete)
-            release_outcome = self._handle_post_publication_release(model, trainer)
-            if release_outcome == "stop" or self.round_index == self.resident_rounds:
-                control.should_training_stop = True
-                return control
-            run_root = self.out.parent.parent
-            next_round = run_root / f"round-{self.round_index + 1:02d}"
-            deadline = time.monotonic() + 21600
-            while not (next_round / "actor-ready.json").is_file():
-                stop = run_root / "actor-stop.json"
-                if stop.is_file():
-                    if json.loads(stop.read_text())["step"] != self.round_index:
-                        raise RuntimeError("Controller stop refers to a different Actor step")
-                    if dist.get_rank() == 0 and getattr(self, "projection_checkpoint", None) is not None:
-                        cancel_projection_export(self.projection_checkpoint)
-                    cleanup_nonexpert_shm(self.projection_checkpoint)
-                    self.projection_checkpoint = None
-                    dist.barrier()
-                    control.should_training_stop = True
-                    return control
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"No training batch released for {next_round}")
-                time.sleep(0.2)
-            if json.loads((next_round / "actor-ready.json").read_text())["step"] != self.round_index + 1:
-                raise RuntimeError(f"Controller released the wrong Actor step: {next_round}")
-            if getattr(self, 'projection_checkpoint', None) is not None:
-                if dist.get_rank() == 0:
-                    wait_projection_export(self.projection_checkpoint)
-                cleanup_nonexpert_shm(self.projection_checkpoint)
-                dist.barrier()
-                self.projection_checkpoint = None
-            if trainer.rollout_state_parking.parked:
-                restored = trainer.rollout_state_parking.restore()
-                save(next_round/f"actor-restored-rank{self.rank}.json", restored)
-            storage_mode = self.plan['actor']['kt_config'].get('kt_full_weight_storage', 'legacy')
-            if storage_mode == 'packed':
-                if self.plan['actor']['retire_actor_bf16_compute_copy']:
-                    expect_mode = "mmap_slab" if self.plan['actor']['reclaim_actor_packed_pages'] else "legacy"
-                    restore_audit = self.plan['actor'].get('update_optimization', {}).get('compute_copy_audit_mode', 'full')
-                    restored_pool = transition_packed_pool(
-                        model,
-                        trainer.optimizer,
-                        resume=True,
-                        expect_mode=expect_mode,
-                        threads=self.plan['actor']['bf16_restore_threads'],
-                        audit_mode=restore_audit,
-                    )
-                    save(next_round / f"actor-bf16-restored-rank{self.rank}.json", restored_pool)
-                    save(next_round / f"actor-packed-restored-rank{self.rank}.json", restored_pool)
-                    self.event('cpu_bf16_compute_restored', **restored_pool)
-                    self.event(
-                        'cpu_packed_restored',
-                        next_round=str(next_round),
-                        layers=restored_pool['layers'],
-                        logical_bytes=restored_pool['logical_bytes'],
-                        mapped_bytes=restored_pool['mapped_bytes'],
-                        seconds=restored_pool['seconds'],
-                    )
-            else:
-                if self.plan['actor']['retire_actor_bf16_compute_copy']:
-                    restored_bf16 = transition_bf16_compute(
-                        model,
-                        trainer.optimizer,
-                        resume=True,
-                        threads=self.plan['actor']['bf16_restore_threads'],
-                    )
-                    save(next_round / f"actor-bf16-restored-rank{self.rank}.json", restored_bf16)
-                    self.event('cpu_bf16_compute_restored', **restored_bf16)
-                if self.plan['actor']['exclusive_cpu_packed_weights']:
-                    expect_mode = "mmap_slab" if self.plan['actor']['reclaim_actor_packed_pages'] else "legacy"
-                    restored_packed = transition_packed_weights(model, resume=True, expect_mode=expect_mode)
-                    save(next_round / f"actor-packed-restored-rank{self.rank}.json", restored_packed)
-                    self.event(
-                        'cpu_packed_restored',
-                        next_round=str(next_round),
-                        layers=restored_packed['layers'],
-                        logical_bytes=restored_packed['logical_bytes'],
-                        mapped_bytes=restored_packed['mapped_bytes'],
-                        seconds=restored_packed['seconds'],
-                    )
-            if self.plan['actor']['retire_cpu_gradients_during_rollout']:
-                restored_cpu = transition_gradients(model, resume=True)
-                self.event('cpu_gradients_restored', **restored_cpu)
-            dataset = FixedRows(next_round / "batch")
-            validate_rows(dataset, self.plan)
-            self.round_index += 1
-            self.data.rows, self.data.valid_tokens = dataset.rows, dataset.valid_tokens
-            self.data.configure(self.plan, self.round_index)
-            self.out = next_round / "actor"
-            (self.out / "old_logp").mkdir(exist_ok=True)
-            self.start_step, self.target_step = state.global_step, state.global_step + self.plan["actor"]["optimizer_steps_per_rollout"]
-            trainer.seen.clear()
-            trainer.scale_checks = 0
-            trainer.clip_audit_passed = False
-            self.on_train_begin(args, state, control, model, trainer.optimizer)
-            return control
-        control.should_training_stop = True
-        control.should_save = True
-        return control
+    def before_gradients_retired(self, model):
+        self.check_round(model)
 
     def check_postforward(self, model):
         now = self.probe(model)
@@ -598,6 +352,41 @@ class Evidence(TrainerCallback):
         # A nonlinear multi-update policy need not improve this first-order proxy.
         # Record it as a diagnostic, never reject a valid optimizer step on its sign.
         self.event('update_direction_verified',weighted_delta_sum=total,surrogate_loss_drop=surrogate_drop)
+
+    def finish_round(self, model, *, model_only, synchronize=False):
+        if not self.round_checked:
+            self.check_round(model)
+        self.round_checked = False
+        folder, world, plan = self.out, dist.get_world_size(), self.plan
+        if self.rank == 0:
+            save(folder / "native-expert-profile.json", collect_kt_sft_profile(model))
+        self.park_round(model, synchronize)
+        if self.rank != 0:
+            return
+        all_records=[x for i in range(world) for x in json.loads((folder/f"update-rank{i}.json").read_text())]
+        for role in ("cpu_expert","gpu_router","gpu_attention"):
+            assert any(x["role"]==role and x["step"]==self.target_step and x["examples"] for x in all_records),role
+        for record in all_records:
+            role = 'cpu_expert' if record['role'] == 'cpu_expert' else 'gpu'
+            mode = plan['actor']['precision'][role]
+            assert record['master_dtype'] == ('torch.float32' if mode['keep_fp32_master'] else None)
+            assert set(record['moment_dtypes'].values()) == {'torch.' + mode['adam_state_dtype']}
+            # A sparse/zero-advantage minibatch can have zero gradients or
+            # momentum cancellation; exact nonzero movement is diagnostic.
+        for i in range(world):
+            probe=json.loads((folder/f"postforward-rank{i}.json").read_text())
+            assert probe["logits_max_abs"]>0 and probe["dirty_experts"]==0
+        checkpoint = folder/f"trainer/checkpoint-{self.target_step}"
+        for key in ("kt_full_experts.index.json", "trainer_state.json"):
+            assert (checkpoint/key).is_file(), key
+        assert any(checkpoint.glob("model*.safetensors")) or (checkpoint / "kt_nonexpert_shm.index.json").is_file(), "Missing nonexpert weights"
+        for key in ("kt_optimizer.index.json", "scheduler.pt"):
+            assert (checkpoint/key).is_file() != model_only, key
+        save(folder/"accepted.json",dict(world=world,updates=self.target_step-self.start_step,roles=[x["role"] for x in all_records],
+            start_step=self.start_step,end_step=self.target_step,unique_responses=len(self.data.rows),ppo_epochs=plan["actor"]["ppo_epochs"],
+            minibatches_per_epoch=plan["actor"]["minibatches_per_epoch"],
+            checkpoint_kind="model_only" if model_only else "full",
+            valid_response_tokens=self.data.valid_tokens,optimizer_schedule_steps=plan['optimizer_schedule_steps']))
 
 
 class GRPOTrainer(BaseGRPOTrainer):
@@ -814,103 +603,18 @@ def main(config_path, batch_dir, folder, restore_from=None, resume_training=Fals
     elif plan["runtime"]["require_precision_gate"]:
         from ktrl.trainer.precision_gate import verify
         verify(config_path)
-    from ktrl.workers.engine.fsdp.hot_experts import configure_hot_experts
-    configure_hot_experts(plan["actor"])
-    rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", timeout=timedelta(minutes=75), device_id=torch.device("cuda",rank))
-    world = dist.get_world_size()
-    if world != plan["actor"]["world_size"]:
-        raise ValueError(f"Actor has {world} ranks, expected {plan['actor']['world_size']}")
-    dataset = FixedRows(batch_dir)
-    validate_rows(dataset, plan)
-    start_step = json.loads((restore_from/'trainer_state.json').read_text())['global_step'] if resume_training else 0
-    evidence = Evidence(folder, dataset,start_step)
-    evidence.resume_checkpoint = restore_from
-    evidence.resident_rounds = resident_rounds
-    evidence.resident_smoke = validation and bool(resident_rounds)
-    evidence.plan = plan
-    evidence.round_index = start_step // plan["actor"]["optimizer_steps_per_rollout"] + 1
-    evidence.target_step = start_step + plan["actor"]["optimizer_steps_per_rollout"]
-    dataset.configure(plan, evidence.round_index)
-    (folder/"old_logp").mkdir(exist_ok=True)
-    evidence.event("load_start")
+    rank = init_distributed(plan)
+    evidence = first_round(Evidence, plan, batch_dir, folder, restore_from, resume_training, resident_rounds)
     validate_loss_math(torch.device("cuda", rank))
-    kt = dict(plan["actor"]["kt_config"],kt_skip_expert_loading=True,kt_lora_rank=0,
-              kt_model_max_length=(plan["inputs"]["context_length"] if resident_rounds
-                                   else max(len(r["prompt"])+len(r["response"]) for r in dataset.rows)),
-              kt_max_cache_depth=1)
-    gpu_recompute = kt["kt_activation_policy"]["gpu"] == "recompute"
-    if restore_from:
-        kt["kt_expert_checkpoint_path"] = str(restore_from)
-    args = TrainingArguments(output_dir=str(folder/"trainer"), per_device_train_batch_size=1,
-        gradient_accumulation_steps=plan["gradient_accumulation_steps"], learning_rate=plan["actor"]["learning_rate"],
-        weight_decay=plan["actor"]["weight_decay"],
-        adam_beta1=plan["actor"]["betas"][0],adam_beta2=plan["actor"]["betas"][1],adam_epsilon=1e-8,
-        optim="adamw_torch",max_grad_norm=plan["actor"]["clip_grad"],
-        lr_scheduler_type="constant",max_steps=plan['optimizer_schedule_steps'],logging_steps=1,save_strategy="steps",save_steps=1,report_to="none",
-        dataloader_num_workers=0, dataloader_pin_memory=False,remove_unused_columns=False,
-        accelerator_config={'gradient_accumulation_kwargs':{'sync_each_batch':True}},
-        bf16=True,seed=plan['inputs']['seed'],ignore_data_skip=True,gradient_checkpointing=gpu_recompute,
-        gradient_checkpointing_kwargs=(
-            {"use_reentrant": False, "context_fn": checkpoint_context} if gpu_recompute else None
-        ),
-        fsdp="full_shard auto_wrap",fsdp_config={"version":2,"cpu_ram_efficient_loading":True,
-           "reshard_after_forward":True,"transformer_layer_cls_to_wrap":architecture_spec(plan["model"]["architecture"])["wrap_classes"]},
-        kt_config=kt)
-    shard_dtype = getattr(torch, plan['actor']['gpu_shard_dtype'])
-    arch_spec = architecture_spec(plan['model']['architecture'])
-    auto_model_cls = getattr(transformers, arch_spec['auto_model_cls'])
-    model = auto_model_cls.from_pretrained(str(restore_from or plan["model"]["path"]),
-                dtype=shard_dtype if restore_from else torch.bfloat16,
-                device_map={"":f"cuda:{rank}"},attn_implementation="sdpa",local_files_only=True)
-    # LlamaFactory full tuning upcasts registered trainable parameters; native KT
-    # owns its BF16 CPU expert buffers separately. Never upcast/migrate those buffers.
-    for parameter in model.parameters():
-        if parameter.requires_grad and parameter.numel():
-            assert parameter.device.type=='cuda'
-            parameter.data = parameter.data.to(shard_dtype)
-    # A loop variable would otherwise retain the original full lm_head after
-    # FSDP2 replaces module parameters with new DTensor Parameters.
-    del parameter
-    router_cleanup = release_unused_router_weights(model)
-    save(folder/f"router-cleanup-rank{dist.get_rank()}.json", router_cleanup)
-    if not model._kt_wrappers:
-        raise RuntimeError("Actor model has no KT expert layers")
-    expect_allocator = "mmap_slab" if plan["actor"]["reclaim_actor_packed_pages"] else "legacy"
-    allocator_error = [None]
-    allocator_proof = None
-    if rank == 0:
-        try:
-            allocator_proof = verify_packed_weight_allocator(model, expect_mode=expect_allocator)
-            save(folder / f"packed-allocator-init-rank{rank}.json", allocator_proof)
-        except BaseException as exc:
-            allocator_error[0] = repr(exc)
-    dist.broadcast_object_list(allocator_error, src=0)
-    if allocator_error[0] is not None:
-        raise RuntimeError(f"Initial packed weight allocator verification failed: {allocator_error[0]}")
+    args = training_arguments(evidence, restore_from)
+    model, router_cleanup, allocator_proof = load_model(plan, restore_from)
+    save(folder / f"router-cleanup-rank{rank}.json", router_cleanup)
     if allocator_proof is not None:
-        evidence.event(
-            "packed_allocator_verified",
-            expected_mode=expect_allocator,
-            layers=allocator_proof["layers"],
-            total_logical_bytes=allocator_proof["total_logical_bytes"],
-            total_mapped_bytes=allocator_proof["total_mapped_bytes"],
-        )
-    model.config.use_cache=False
-    evidence.event("loaded",wrappers=len(model._kt_wrappers))
-    trainer = GRPOTrainer(dataset,evidence,model=model,args=args,data_collator=collate,
-                          rollout_correction=plan["rollout_correction"])
-    from torch.distributed.fsdp import MixedPrecisionPolicy
-    reduce_dtype = getattr(torch, plan['actor']['mixed_precision_policy']['reduce_dtype'])
-    trainer.accelerator.state.fsdp_plugin.mixed_precision_policy=MixedPrecisionPolicy(
-        param_dtype=torch.bfloat16,reduce_dtype=reduce_dtype)
-    evidence.trainer=trainer
-    trainer.rollout_state_parking = GPUStateParking(slab_bytes=evidence.plan["actor"]["parking_slab_mib"] * 2**20)
-    trainer.accelerator.state.fsdp_plugin.set_state_dict_type("FULL_STATE_DICT")
-    # Trainer initializes the FSDP plugin in sharded mode and rejects model-only
-    # saves in that mode. Enable them after selecting the native full export.
-    trainer.args.save_only_model = save_model_only or bool(resident_rounds)
+        save(folder / f"packed-allocator-init-rank{rank}.json", allocator_proof)
+        evidence.event("packed_allocator_verified", expected_mode=packed_page_mode(plan),
+                       **{key: allocator_proof[key] for key in ("layers", "total_logical_bytes", "total_mapped_bytes")})
+    evidence.event("loaded", wrappers=len(model._kt_wrappers))
+    trainer = build_trainer(GRPOTrainer, evidence, model, args, save_model_only)
     if restore_from and not resume_training:
         from .restore import restore_only
         restore_only(trainer, evidence, restore_from)
@@ -918,80 +622,8 @@ def main(config_path, batch_dir, folder, restore_from=None, resume_training=Fals
         return
     trainer.train(resume_from_checkpoint=str(restore_from) if resume_training else None)
     if not resident_rounds:
-        finish_round(trainer, evidence, trainer.model, model_only=save_model_only)
+        evidence.finish_round(trainer.model, model_only=save_model_only)
     dist.destroy_process_group()
-
-
-def finish_round(trainer, evidence, model, *, model_only, synchronize=False, checks_complete=False):
-    folder, dataset = evidence.out, evidence.data
-    rank, world = dist.get_rank(), dist.get_world_size()
-    if not checks_complete:
-        evidence.check_postforward(model)
-        evidence.check_update_direction(model)
-    if rank == 0:
-        save(folder/"native-expert-profile.json", collect_kt_sft_profile(model))
-    if synchronize and evidence.plan['actor']['exclusive_cpu_packed_weights']:
-        storage_mode = evidence.plan['actor']['kt_config'].get('kt_full_weight_storage', 'legacy')
-        if storage_mode == 'packed':
-            # Packed single-copy pool must stay alive for Option (a) publication and
-            # is retired after ATOMIC_READY inside _handle_post_publication_release.
-            evidence.event('cpu_packed_retained_for_publication', storage='packed')
-        else:
-            expect_mode = "mmap_slab" if evidence.plan['actor']['reclaim_actor_packed_pages'] else "legacy"
-            retired_packed = transition_packed_weights(model, resume=False, expect_mode=expect_mode)
-            save(folder / f"actor-packed-retired-rank{rank}.json", retired_packed)
-            evidence.event(
-                'cpu_packed_retired',
-                layers=retired_packed['layers'],
-                logical_bytes=retired_packed['logical_bytes'],
-                mapped_bytes=retired_packed['mapped_bytes'],
-                seconds=retired_packed['seconds'],
-            )
-    assert trainer.state.global_step==evidence.target_step and len(trainer.seen)==len(dataset)//world
-    all_uids=[None]*world
-    dist.all_gather_object(all_uids,trainer.seen)
-    assert sorted(uid for part in all_uids for uid in part)==sorted(r["uid"] for r in dataset.rows for _ in range(evidence.plan["actor"]["ppo_epochs"]))
-    dist.barrier()
-    if synchronize:
-        # CPU gradient buffers belong to KT and must retain their contract.
-        released_grad_bytes = release_cuda_gradients(trainer.optimizer)
-        torch.cuda.synchronize()
-        parking = None
-        if evidence.plan['actor']['offload_gpu_state_during_rollout']:
-            parking = trainer.rollout_state_parking.park(model, trainer.optimizer)
-        torch.cuda.empty_cache()
-        save(folder/f"actor-idle-rank{rank}.json", dict(
-            released_cuda_gradient_bytes=released_grad_bytes, parking=parking,
-            allocated=torch.cuda.memory_allocated(), reserved=torch.cuda.memory_reserved()))
-        save(folder/f"resident-rank{rank}.json", dict(pid=os.getpid(), step=trainer.state.global_step,
-             scheduler_epoch=trainer.lr_scheduler.last_epoch, optimizer_id=id(trainer.optimizer),
-             allocated=torch.cuda.memory_allocated(), reserved=torch.cuda.memory_reserved()))
-        dist.barrier()
-    if rank==0:
-        all_records=[x for i in range(world) for x in json.loads((folder/f"update-rank{i}.json").read_text())]
-        for role in ("cpu_expert","gpu_router","gpu_attention"):
-            assert any(x["role"]==role and x["step"]==evidence.target_step and x["examples"] for x in all_records),role
-        for record in all_records:
-            role = 'cpu_expert' if record['role'] == 'cpu_expert' else 'gpu'
-            mode = evidence.plan['actor']['precision'][role]
-            assert record['master_dtype'] == ('torch.float32' if mode['keep_fp32_master'] else None)
-            assert set(record['moment_dtypes'].values()) == {'torch.' + mode['adam_state_dtype']}
-            # A sparse/zero-advantage minibatch can have zero gradients or
-            # momentum cancellation; exact nonzero movement is diagnostic.
-        for i in range(world):
-            probe=json.loads((folder/f"postforward-rank{i}.json").read_text())
-            assert probe["logits_max_abs"]>0 and probe["dirty_experts"]==0
-        checkpoint = folder/f"trainer/checkpoint-{evidence.target_step}"
-        for key in ("kt_full_experts.index.json", "trainer_state.json"):
-            assert (checkpoint/key).is_file(), key
-        assert any(checkpoint.glob("model*.safetensors")) or (checkpoint / "kt_nonexpert_shm.index.json").is_file(), "Missing nonexpert weights"
-        for key in ("kt_optimizer.index.json", "scheduler.pt"):
-            assert (checkpoint/key).is_file() != model_only, key
-        save(folder/"accepted.json",dict(world=world,updates=evidence.target_step-evidence.start_step,roles=[x["role"] for x in all_records],
-            start_step=evidence.start_step,end_step=evidence.target_step,unique_responses=len(dataset.rows),ppo_epochs=evidence.plan["actor"]["ppo_epochs"],
-            minibatches_per_epoch=evidence.plan["actor"]["minibatches_per_epoch"],
-            checkpoint_kind="model_only" if model_only else "full",
-            valid_response_tokens=dataset.valid_tokens,optimizer_schedule_steps=evidence.plan['optimizer_schedule_steps']))
 
 
 if __name__ == "__main__":

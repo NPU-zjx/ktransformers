@@ -45,7 +45,7 @@ KTRL 在 KT 原生推理和微调能力上实现同步在线 GRPO。`ktrl run` �
 
 | 文件 | 作用 |
 |---|---|
-| `actor_entry.py` | 多轮 Actor 的启动入口和常驻流程 |
+| `actor_entry.py` | 多轮 Actor 的启动入口，另加计时和 HF 导出 |
 | `rollout.py` | 和环境交互、生成多轮回答并打分 |
 | `continuous_token.py` | 把多轮对话拼成连续的 token 和 mask，移植自 veRL |
 | `chunked_logprob.py` | 分块计算长序列的 token 概率 |
@@ -56,7 +56,9 @@ KTRL 在 KT 原生推理和微调能力上实现同步在线 GRPO。`ktrl run` �
 
 | 文件 | 作用 |
 |---|---|
-| `actor_update.py` | 单轮 Actor 的启动入口和常驻流程 |
+| `actor_update.py` | 单轮 Actor 的启动入口，另加参数抽样、探针和裁剪审计 |
+| `actor_setup.py` | 两种 Actor 共用的启动过程：进程组、首个批次、模型和训练器 |
+| `actor_rounds.py` | 两种 Actor 共用的常驻流程：导出、让出显存、等待发布、恢复、进入下一轮 |
 | `actor_trainer.py` | 单轮和多轮共用的训练器：loss、优化器、裁剪、检查点 |
 | `actor_batch.py` | 批次的读取、校验、分批和拼接 |
 | `logprob.py` | 由完整 logits 计算 token 概率 |

@@ -17,6 +17,7 @@ from ktrl.trainer.online_native import generate
 
 ROOT = Path(__file__).resolve().parents[2]
 ACTOR_ENTRIES = ("ktrl/workers/engine/fsdp/actor_update.py", "ktrl/trainer/multiturn/actor_entry.py")
+ACTOR_SETUP = "ktrl/workers/engine/fsdp/actor_setup.py"
 ACTOR_TRAINER = "ktrl/workers/engine/fsdp/actor_trainer.py"
 MODEL = {
     "architectures": ["Qwen3MoeForCausalLM"],
@@ -95,12 +96,14 @@ class WiringTest(unittest.TestCase):
 
     def test_optimizer_arguments_come_from_the_plan(self):
         for path in ACTOR_ENTRIES:
-            call, = self.calls(path, "TrainingArguments")
-            values = {keyword.arg: keyword.value for keyword in call.keywords}
-            for key in ("learning_rate", "weight_decay", "adam_beta1", "adam_beta2", "max_grad_norm"):
-                with self.subTest(path=path, key=key):
-                    names = {node.id for node in ast.walk(values[key]) if isinstance(node, ast.Name)}
-                    self.assertTrue(names & {"plan", "betas"}, ast.unparse(values[key]))
+            self.assertEqual(self.calls(path, "TrainingArguments"), [])
+            self.assertEqual(len(self.calls(path, "training_arguments")), 1)
+        call, = self.calls(ACTOR_SETUP, "TrainingArguments")
+        values = {keyword.arg: ast.unparse(keyword.value) for keyword in call.keywords}
+        for key, source in (("learning_rate", "learning_rate"), ("weight_decay", "weight_decay"), ("adam_beta1", "betas"),
+                            ("adam_beta2", "betas"), ("max_grad_norm", "clip_grad")):
+            with self.subTest(key=key):
+                self.assertTrue(values[key].startswith(f"actor['{source}']"), values[key])
 
     def test_scheduler_receives_warmup(self):
         call, = self.calls(ACTOR_TRAINER, "RolloutScheduler")

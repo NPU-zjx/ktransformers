@@ -6,4 +6,4 @@ Actor 和 rollout 使用同一个逐层专家放置。Actor 复用 KT SFT 的 `K
 
 [actor_update.py](actor_update.py) 把 GRPO 的 token loss 交给支持 KT 的 Transformers Trainer。常驻模式在每次更新后导出模型权重并等待控制器发来新批次。进入下一次反向前逐 rank 核验参数和 Adam 状态接续。固定批和单层对照是独立的诊断入口。
 
-单轮入口 `actor_update.py` 和多轮入口 [actor_entry.py](../../../trainer/multiturn/actor_entry.py) 共用三个模块：[actor_batch.py](actor_batch.py) 读取和校验批次；[logprob.py](logprob.py) 计算单轮和梯度诊断用的 token 概率，多轮用分块的 [chunked_logprob.py](../../../trainer/multiturn/chunked_logprob.py)；[actor_trainer.py](actor_trainer.py) 是唯一的训练器实现，包括 loss、优化器、调度、裁剪、检查点和冻结旧概率。两个入口只提供各自的概率计算和只读的观察钩子，钩子不得修改 loss、mask 或梯度。
+单轮入口 `actor_update.py` 和多轮入口 [actor_entry.py](../../../trainer/multiturn/actor_entry.py) 共用五个模块：[actor_batch.py](actor_batch.py) 读取和校验批次；[logprob.py](logprob.py) 计算单轮和梯度诊断用的 token 概率，多轮用分块的 [chunked_logprob.py](../../../trainer/multiturn/chunked_logprob.py)；[actor_setup.py](actor_setup.py) 负责启动，包括进程组、模型加载和训练参数；[actor_rounds.py](actor_rounds.py) 负责常驻流程，包括导出权重、让出显存、等待发布、恢复状态和进入下一轮；[actor_trainer.py](actor_trainer.py) 是唯一的训练器实现，包括 loss、优化器、调度、裁剪、检查点和冻结旧概率。两个入口只提供各自的概率计算、轮次检查和只读的观察钩子，钩子不得修改 loss、mask 或梯度。

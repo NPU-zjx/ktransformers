@@ -820,6 +820,7 @@ class ControllerReleaseHandshakeTest(unittest.TestCase):
         from unittest.mock import patch
 
         # Stub optional runtime deps only if missing so test runs cleanly in both Linux and minimal envs.
+        from ktrl.workers.engine.fsdp import actor_rounds as rounds
         from ktrl.workers.engine.fsdp import actor_update as au
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -862,13 +863,13 @@ class ControllerReleaseHandshakeTest(unittest.TestCase):
                     return None
 
                 wait_calls = []
-                with patch.object(au.dist, "get_rank", return_value=rank), \
-                     patch.object(au.dist, "get_world_size", return_value=4), \
-                     patch.object(au.dist, "all_gather_object", side_effect=fake_all_gather), \
-                     patch.object(au.dist, "broadcast_object_list", side_effect=fake_bcast), \
-                     patch.object(au.dist, "barrier", return_value=None), \
-                     patch.object(au, "get_projection_server_nonce", return_value=nonce), \
-                     patch.object(au, "wait_projection_export", side_effect=lambda p: wait_calls.append(p)):
+                with patch.object(rounds.dist, "get_rank", return_value=rank), \
+                     patch.object(rounds.dist, "get_world_size", return_value=4), \
+                     patch.object(rounds.dist, "all_gather_object", side_effect=fake_all_gather), \
+                     patch.object(rounds.dist, "broadcast_object_list", side_effect=fake_bcast), \
+                     patch.object(rounds.dist, "barrier", return_value=None), \
+                     patch.object(rounds, "get_projection_server_nonce", return_value=nonce), \
+                     patch.object(rounds, "wait_projection_export", side_effect=lambda p: wait_calls.append(p)):
                     outcome = ev._handle_post_publication_release(model=None, trainer=types.SimpleNamespace(optimizer=None))
 
                 self.assertEqual(outcome, "released")
@@ -897,9 +898,9 @@ class ControllerReleaseHandshakeTest(unittest.TestCase):
                 ev.plan = {"actor": {"retire_actor_bf16_compute_copy": False}}
                 ev.event = lambda phase, **kw: None
                 cancel_calls = []
-                with patch.object(au.dist, "get_rank", return_value=rank), \
-                     patch.object(au.dist, "barrier", return_value=None), \
-                     patch.object(au, "cancel_projection_export", side_effect=lambda p: cancel_calls.append(p)):
+                with patch.object(rounds.dist, "get_rank", return_value=rank), \
+                     patch.object(rounds.dist, "barrier", return_value=None), \
+                     patch.object(rounds, "cancel_projection_export", side_effect=lambda p: cancel_calls.append(p)):
                     outcome = ev._handle_post_publication_release(model=None, trainer=types.SimpleNamespace(optimizer=None))
                 self.assertEqual(outcome, "stop")
                 self.assertIsNone(ev.projection_checkpoint)
