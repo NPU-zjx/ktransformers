@@ -10,10 +10,14 @@ import sys
 import tempfile
 import unittest
 
+from collections import namedtuple
+
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from ktrl.trainer.grpo import outcome_advantages, policy_loss_sum
-from ktrl.trainer.multiturn.chunked_logprob import ChunkedLinearTokenLogProbs
+from ktrl.trainer.multiturn.chunked_logprob import ChunkedLinearTokenLogProbs, compute_chunked_response_logprobs
 from ktrl.trainer.multiturn.continuous_token import (
     QwenContinuousTokenBuilder,
     ct_merge_assistant_token,
@@ -52,7 +56,65 @@ def _reference_contract_grpo_loss(
     return pg_dual.sum()
 
 
+_Output = namedtuple("_Output", "logits")  # A pytree, so that FSDP2 can hook the root output like a HF ModelOutput.
+
+
+class _TinyCausalLM(torch.nn.Module):
+    """The attributes compute_chunked_response_logprobs relies on. 53 rows split unevenly over two ranks."""
+
+    def __init__(self):
+        super().__init__()
+        self.model = torch.nn.Module()
+        self.model.embed_tokens = torch.nn.Embedding(53, 16)
+        self.model.norm = torch.nn.LayerNorm(16)
+        self.lm_head = torch.nn.Linear(16, 53, bias=False)
+
+    def forward(self, input_ids, use_cache=False, logits_to_keep=None):
+        hidden = self.model.norm(self.model.embed_tokens(input_ids))
+        return _Output(self.lm_head(hidden if logits_to_keep is None else hidden[:, logits_to_keep]))
+
+
+def _fsdp2_gradient_worker(rank: int, directory: str) -> None:
+    """Every rank holds different samples, so a missing cross-rank sum cannot cancel out."""
+    from torch.distributed.fsdp import fully_shard
+    from torch.distributed.tensor import init_device_mesh
+
+    dist.init_process_group("gloo", init_method=f"file://{directory}/rendezvous", rank=rank, world_size=2)
+    try:
+        torch.manual_seed(7)
+        reference, model = _TinyCausalLM(), _TinyCausalLM()
+        model.load_state_dict(reference.state_dict())
+        batches = [(torch.randint(0, 53, (1, 24 + 9 * r)), 11 + 6 * r) for r in range(2)]
+        weights = [torch.randn(n) for _, n in batches]
+        temperature = 0.7
+
+        dense = []
+        for (ids, n), weight in zip(batches, weights):
+            logp = (reference(ids).logits[0, -n - 1:-1] / temperature).log_softmax(-1)
+            dense.append((logp.gather(1, ids[0, -n:, None]).squeeze(1) * weight).sum())
+        torch.stack(dense).mean().backward()  # FSDP2 averages over ranks.
+
+        # As in the Actor. The default keeps root weights unsharded and never reaches the DTensor branch.
+        fully_shard(model, mesh=init_device_mesh("cpu", (2,)), reshard_after_forward=True)
+        ids, n = batches[rank]
+        logp = compute_chunked_response_logprobs(model, ids, n, chunk_size=5, temperature=temperature)
+        assert hasattr(model.lm_head.weight, "full_tensor"), "lm_head must be sharded again after the forward"
+        (logp * weights[rank]).sum().backward()
+        wanted = dict(reference.named_parameters())
+        for name, parameter in model.named_parameters():
+            torch.testing.assert_close(parameter.grad.full_tensor(), wanted[name].grad, atol=1e-6, rtol=1e-5,
+                                       msg=lambda text, name=name: f"rank {rank} {name}: {text}")
+    finally:
+        dist.destroy_process_group()
+
+
 class TestP4K0Multiturn(unittest.TestCase):
+    @unittest.skipUnless(dist.is_available() and dist.is_gloo_available(), "Gloo is required")
+    def test_two_rank_fsdp2_gradients_match_dense_reference(self):
+        """lm_head.weight is read outside the module forward, so its gradient must be summed over ranks explicitly."""
+        with tempfile.TemporaryDirectory() as directory:
+            mp.spawn(_fsdp2_gradient_worker, args=(directory,), nprocs=2, join=True)
+
     def test_t3_grpo_loss_formula_matches_contract_fp32(self):
         """T3: synthetic tensor check covering dual-clip, zero-advantage, variable masks, clip_high=0.2."""
         torch.manual_seed(20261213)

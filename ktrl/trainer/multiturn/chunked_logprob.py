@@ -157,11 +157,14 @@ def compute_chunked_response_logprobs(
     w = lm_head.weight
     weight_grad_scale = 1.0
     if hasattr(w, "full_tensor"):
-        # FSDP2 DTensor backward on full_tensor() performs ReduceScatter(SUM),
-        # whereas FSDP2 averages gradients across DP ranks (1 / world_size).
+        # full_tensor() treats its gradient as already reduced: by default each rank keeps
+        # only the gradient of its own samples. Partial makes backward sum over ranks, and
+        # 1 / world_size then matches the FSDP2 average used for every other parameter.
+        from torch.distributed.tensor import Partial
+
         if dist.is_available() and dist.is_initialized():
             weight_grad_scale = 1.0 / float(dist.get_world_size())
-        w_eff = w.to(h_resp.dtype).full_tensor()
+        w_eff = w.to(h_resp.dtype).full_tensor(grad_placements=[Partial()] * w.device_mesh.ndim)
     else:
         w_eff = w.to(h_resp.dtype) if w.dtype != h_resp.dtype else w
 
