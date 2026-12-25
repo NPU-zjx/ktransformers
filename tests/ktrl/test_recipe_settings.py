@@ -17,6 +17,7 @@ from ktrl.trainer.online_native import generate
 
 ROOT = Path(__file__).resolve().parents[2]
 ACTOR_ENTRIES = ("ktrl/workers/engine/fsdp/actor_update.py", "ktrl/trainer/multiturn/actor_entry.py")
+ACTOR_TRAINER = "ktrl/workers/engine/fsdp/actor_trainer.py"
 MODEL = {
     "architectures": ["Qwen3MoeForCausalLM"],
     "num_hidden_layers": 48, "num_experts": 128, "num_experts_per_tok": 8,
@@ -102,15 +103,14 @@ class WiringTest(unittest.TestCase):
                     self.assertTrue(names & {"plan", "betas"}, ast.unparse(values[key]))
 
     def test_scheduler_receives_warmup(self):
-        for path in ACTOR_ENTRIES:
-            call, = self.calls(path, "RolloutScheduler")
-            self.assertIn("warmup_steps", ast.unparse(call), path)
+        call, = self.calls(ACTOR_TRAINER, "RolloutScheduler")
+        self.assertIn("warmup_steps", ast.unparse(call))
 
     def test_every_logp_uses_the_sampling_temperature(self):
         single = [c for c in self.calls(ACTOR_ENTRIES[0], "apply") if ast.unparse(c.func) == "TokenLogProbs.apply"]
         checked = [c for c in single if "sampling_temperature" in ast.unparse(c)]
         # The remaining call is the startup self-check of the default path.
-        self.assertEqual((len(single), len(checked)), (4, 3))
+        self.assertEqual((len(single), len(checked)), (3, 2))
         call, = self.calls(ACTOR_ENTRIES[1], "compute_chunked_response_logprobs")
         self.assertIn("sampling_temperature", ast.unparse(call))
         call, = [c for c in self.calls("ktrl/workers/engine/fsdp/gradient_probe.py", "apply")

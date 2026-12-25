@@ -205,7 +205,7 @@ class JointSumsqT2SingleTensorTest(unittest.TestCase):
                 self.assertTrue(math.isinf(float(legacy_norm.item())))
                 self.assertTrue(math.isinf(float(joint_norm.item())))
 
-            # Verify KTRL outer guard (`actor_update.py:901`) raises for both
+            # Verify KTRL outer guard (`BaseGRPOTrainer.record_grad_norm`) raises for both
             for label, val in (("legacy", float(legacy_norm.item())), ("joint", float(joint_norm.item()))):
                 with self.assertRaisesRegex(RuntimeError, "invalid full gradient norm"):
                     if not 0 <= val < float("inf"):
@@ -408,7 +408,8 @@ class JointSumsqRankLocalAssertionTest(unittest.TestCase):
             device=torch.device("cpu"),
             unscale_gradients=lambda: None,
         )
-        trainer = SimpleNamespace(
+        trainer = object.__new__(GRPOTrainer)
+        trainer.__dict__.update(
             evidence=evidence,
             optimizer=SimpleNamespace(param_groups=[{"params": all_opt_params}]),
             args=SimpleNamespace(max_grad_norm=1.0),

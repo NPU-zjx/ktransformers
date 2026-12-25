@@ -12,7 +12,6 @@ unmodified while adding:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import time
@@ -21,16 +20,12 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from torch.utils.data import SequentialSampler
 import transformers
-from transformers import Trainer, TrainerCallback, TrainingArguments
-from kt_kernel.sft import get_kt_named_trainable_params, get_kt_rank_local_parameter_names
+from transformers import TrainerCallback, TrainingArguments
+from kt_kernel.sft import get_kt_named_trainable_params
 
 from ktrl.configs.recipe import architecture_spec, load_plan
-from ktrl.trainer.cpu_thread_scope import cpu_intraop_threads
-from ktrl.trainer.grpo import policy_loss_sum, sampling_temperature
-from ktrl.trainer.rollout_correction import freeze_response, loss_terms, rejection_plan
-from ktrl.trainer.master_adamw import MasterAdamW
+from ktrl.trainer.grpo import sampling_temperature
 from ktrl.trainer.multiturn.chunked_logprob import compute_chunked_response_logprobs
 from ktrl.trainer.multiturn.observer import (
     emit_observer_config,
@@ -40,7 +35,7 @@ from ktrl.trainer.multiturn.observer import (
 )
 from ktrl.workers.engine.fsdp import checkpoint_context
 from ktrl.workers.engine.fsdp.actor_batch import FixedRows, collate, validate_rows
-from ktrl.workers.engine.fsdp.bounded_model_save import save_bounded_model
+from ktrl.workers.engine.fsdp.actor_trainer import BaseGRPOTrainer, save
 from ktrl.workers.engine.fsdp.cpu_residency import (
     transition_bf16_compute,
     transition_gradients,
@@ -48,35 +43,18 @@ from ktrl.workers.engine.fsdp.cpu_residency import (
     transition_packed_weights,
     verify_packed_weight_allocator,
 )
-from ktrl.workers.engine.fsdp.gradient_accumulation import GradientAccumulationTrainerMixin
-from ktrl.workers.engine.fsdp.joint_clip import clip_grad_norm_joint_sumsq, resolve_rank_local_parameters
 from ktrl.workers.engine.fsdp.residency import (
     GPUStateParking,
+    local_tensor,
     release_cuda_gradients,
     release_unused_router_weights,
 )
 from ktrl.weights.nonexpert_shm import cleanup_nonexpert_shm
 from ktrl.weights.projection_stream import (
     cancel_projection_export,
-    export_projection_index,
     get_projection_server_nonce,
     wait_projection_export,
 )
-from ktrl.weights.publication_trace import profiled
-
-
-def save(path: Path, data) -> None:
-    temp = path.with_name(path.name + ".tmp")
-    payload = json.dumps(data, indent=2, allow_nan=False)
-    with temp.open("w", encoding="utf-8") as handle:
-        handle.write(payload)
-        handle.flush()
-        os.fsync(handle.fileno())
-    temp.replace(path)
-
-
-def local_tensor(tensor):
-    return tensor.to_local() if hasattr(tensor, "to_local") else tensor
 
 
 class FormalActorCallback(TrainerCallback):
@@ -420,205 +398,30 @@ class FormalActorCallback(TrainerCallback):
         return control
 
 
-class MultiturnGRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
-    def __init__(self, dataset, evidence: FormalActorCallback, *, rollout_correction, **kwargs):
-        self.evidence = evidence
-        self.seen: list[str] = []
-        self.step_seen: list[str] = []
-        self.rollout_correction = rollout_correction
-        super().__init__(train_dataset=dataset, callbacks=[evidence], **kwargs)
-        self.gradient_accumulation_dtype = evidence.plan["actor"]["gradient_accumulation_dtype"]
-        self.model_accepts_loss_kwargs = False
-        self.grad_norm = None
+class MultiturnGRPOTrainer(BaseGRPOTrainer):
+    """Multi-turn trainer: chunked LM head for long sequences, masked loss, lightweight timings."""
 
-    @profiled("actor_checkpoint_export")
-    def _save_checkpoint(self, model, trial):
-        started = time.monotonic()
-        for layer in getattr(model, "_kt_wrappers", ()):
-            backend = getattr(layer, "wrapper", None)
-            if backend is not None and getattr(backend, "_bf16_compute_retired", False):
-                raise RuntimeError("Refusing checkpoint save while Actor CPU BF16 compute copy is retired")
-        if self.evidence.plan["actor"]["stream_cpu_expert_publication"] and self.args.save_only_model:
-            if self.evidence.plan["model"]["architecture"] != "Qwen3MoeForCausalLM":
-                raise RuntimeError("BF16 wire dtype is verified for Qwen3MoeForCausalLM only")
-            checkpoint = Path(self.args.output_dir) / f"checkpoint-{self.state.global_step}"
-            error = [None]
-            pub_cfg = self.evidence.plan["actor"]["publication"]
-            pub_mode = pub_cfg.get("mode", "audit")
-            ne_transport = pub_cfg.get("nonexpert_transport", "disk")
-            if dist.get_rank() == 0:
-                try:
-                    export_projection_index(
-                        model._kt_wrappers,
-                        checkpoint,
-                        self.state.global_step,
-                        producer_hash_workers=pub_cfg["producer_hash_workers"],
-                        mode=pub_mode,
-                    )
-                except Exception as exc:
-                    error[0] = repr(exc)
-            dist.broadcast_object_list(error, src=0)
-            if error[0]:
-                raise RuntimeError("Cannot create expert projection owner: " + error[0])
-            saved = save_bounded_model(model, checkpoint, wire_bf16=True, transport=ne_transport)
-            if dist.get_rank() == 0:
-                self.state.save_to_json(str(checkpoint / "trainer_state.json"))
-                model.config.save_pretrained(str(checkpoint))
-                save(self.evidence.out / "bounded-model-save.json", saved)
-            dist.barrier()
-            self.evidence.projection_checkpoint = checkpoint
-        else:
-            super()._save_checkpoint(model, trial)
-        self.evidence.event("checkpoint_saved", seconds=time.monotonic() - started, model_only=self.args.save_only_model)
-
-    def create_scheduler(self, num_training_steps, optimizer=None):
-        if self.lr_scheduler is None:
-            from ktrl.trainer.ppo_scheduler import RolloutScheduler
-
-            self.lr_scheduler = RolloutScheduler(
-                optimizer or self.optimizer,
-                self.evidence.plan["actor"]["optimizer_steps_per_rollout"],
-                self.evidence.plan["actor"]["warmup_steps"],
-            )
-        return self.lr_scheduler
-
-    def create_optimizer(self, model=None):
-        if self.optimizer is None:
-            uopt = self.evidence.plan["actor"]["update_optimization"]
-            precision = self.evidence.plan["actor"]["precision"]
-            self.optimizer_cls_and_kwargs = (
-                MasterAdamW,
-                dict(
-                    lr=self.args.learning_rate,
-                    betas=(self.args.adam_beta1, self.args.adam_beta2),
-                    eps=self.args.adam_epsilon,
-                    weight_decay=self.args.weight_decay,
-                    cpu_parameters=getattr(self, "_kt_rank_local_optimizer_parameters", ()),
-                    gpu_keep_fp32_master=precision["gpu"]["keep_fp32_master"],
-                    cpu_keep_fp32_master=precision["cpu_expert"]["keep_fp32_master"],
-                    gpu_adam_state_dtype=getattr(torch, precision["gpu"]["adam_state_dtype"]),
-                    cpu_adam_state_dtype=getattr(torch, precision["cpu_expert"]["adam_state_dtype"]),
-                    cpu_threads=uopt["optimizer_threads"],
-                    cpu_optimizer_backend=uopt["cpu_optimizer_backend"],
-                    compute_copy_audit_mode=uopt["compute_copy_audit_mode"],
-                    audit_sample_elements=uopt["audit_sample_elements"],
-                    reuse_grad_cast_buffer=uopt["reuse_grad_cast_buffer"],
-                ),
-            )
-        return super().create_optimizer(model)
-
-    def _get_train_sampler(self, train_dataset=None):
-        return SequentialSampler(train_dataset if train_dataset is not None else self.train_dataset)
-
-    def _compute_logp(self, model, ids: torch.Tensor, n: int) -> torch.Tensor:
+    def response_logp(self, model, ids, n):
         chunk_size = int(self.evidence.plan["actor"].get("logprob_chunk_size") or 2048)
         return compute_chunked_response_logprobs(
             model, ids, n, chunk_size=chunk_size, temperature=sampling_temperature(self.evidence.plan)
         )
 
-    def freeze_old_logp(self, model):
-        folder = self.evidence.out / "old_logp"
-        self.old_hashes = {}
-        model.eval()
-        with torch.no_grad():
-            for row in self.train_dataset.rows[dist.get_rank() :: dist.get_world_size()]:
-                uid = row["uid"]
-                n = len(row["response"])
-                ids = torch.tensor([row["prompt"] + row["response"]], device=torch.cuda.current_device(), dtype=torch.long)
-                def recompute():
-                    return self._compute_logp(model, ids, n)
-                old = freeze_response(row, ids[0, -n:], recompute, self.rollout_correction, self.evidence.event)
-                torch.save(old, folder / f"{uid}.pt")
-        model.train()
-        dist.barrier()
-        self.rs_counts, self.rs_masks = rejection_plan(self.train_dataset, folder, self.rollout_correction)
-        if self.rs_counts:
-            self.evidence.event("rollout_rejection", kept_tokens=sum(int(m.sum()) for m in self.rs_masks.values()),
-                                input_tokens=self.train_dataset.valid_tokens)
-        for row in self.train_dataset.rows:
-            path = folder / f"{row['uid']}.pt"
-            self.old_hashes[row["uid"]] = hashlib.sha256(path.read_bytes()).hexdigest()
-        self.evidence.event("old_logp_batch_frozen", optimizer_step=self.state.global_step, responses=len(self.old_hashes))
-
-    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-        uid = inputs["uid"]
-        ids = inputs["input_ids"]
-        if uid in self.step_seen:
-            raise RuntimeError("Duplicate response inside a PPO minibatch")
-        assert self.evidence.start_step <= self.state.global_step < self.evidence.target_step
-        n = int(inputs["response_length"])
-        mask = inputs["response_mask"].to(ids.device)
-        old_path = self.evidence.out / "old_logp" / f"{uid}.pt"
-        if hashlib.sha256(old_path.read_bytes()).hexdigest() != self.old_hashes[uid]:
-            raise RuntimeError("Frozen old logp changed during PPO updates")
-        old = torch.load(old_path, weights_only=True).to(ids.device).detach()
-        current = self._compute_logp(model, ids, n)
-        assert torch.isfinite(current).all()
-
-        algo = self.evidence.plan["algorithm_params"]
-        clip_low = float(algo["clip_ratio_low"])
-        clip_high = float(algo["clip_ratio_high"])
-        dual_clip = float(algo["clip_ratio_c"])
-
-        weights, mask, denom = loss_terms(self, inputs, old, mask)
-        numerator = policy_loss_sum(
-            current,
-            old,
-            inputs["advantage"],
-            mask,
-            clip_low=clip_low,
-            clip_high=clip_high,
-            dual_clip=dual_clip,
-            rollout_is_weights=weights,
-        )
-        loss = numerator * dist.get_world_size() * self.current_gradient_accumulation_steps / denom
-        self.seen.append(uid)
-        self.step_seen.append(uid)
+    def before_backward(self, inputs, loss, current, old, mask):
         masked_count = int(mask.sum().item())
         self.evidence.event(
             "backward_start",
-            uid=uid,
+            uid=inputs["uid"],
             loss=float(loss.detach().item()),
             optimizer_step=int(self.state.global_step),
-            response_tokens=n,
+            response_tokens=int(inputs["response_length"]),
             masked_tokens=masked_count,
             old_new_max=float((current.detach() - old)[mask].abs().max().item()) if masked_count else 0.0,
         )
-        return loss
-
-    def training_step(self, model, inputs, num_items_in_batch=None):
-        loss = super().training_step(model, inputs, num_items_in_batch)
-        torch.cuda.synchronize()
-        self.evidence.event("backward_complete", uid=inputs["uid"], microbatch=len(self.seen))
-        return loss
 
     def _clip_grad_norm(self, model):
         t0 = time.monotonic()
-        torch.cuda.synchronize()
-        uopt = self.evidence.plan["actor"]["update_optimization"]
-        clip_impl = uopt.get("clip_impl", "joint_sumsq")
-        owned = self.evidence.cpu_parameters
-        clip_threads = uopt["clip_threads"] if owned else None
-        with cpu_intraop_threads(clip_threads):
-            if clip_impl == "joint_sumsq":
-                rank_local_parameters = resolve_rank_local_parameters(self, owned)
-                collective_device = (
-                    self.accelerator._fsdp2_grad_clip_collective_device(self.accelerator.device)
-                    if self.accelerator.is_fsdp2
-                    else self.accelerator.device
-                )
-                value, _ = clip_grad_norm_joint_sumsq(
-                    model.parameters(),
-                    self.args.max_grad_norm,
-                    rank_local_parameters=rank_local_parameters,
-                    collective_device=collective_device,
-                    unscale_gradients=self.accelerator.unscale_gradients,
-                )
-            else:
-                value = super()._clip_grad_norm(model)
-        self.grad_norm = float(value.item())
-        if not 0.0 <= self.grad_norm < float("inf"):
-            raise RuntimeError(f"invalid full gradient norm: {self.grad_norm}")
+        value = super()._clip_grad_norm(model)
         self.evidence.phase_timings["clip_s"] = time.monotonic() - t0
         return value
 
