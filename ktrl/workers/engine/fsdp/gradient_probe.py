@@ -13,7 +13,7 @@ from torch.distributed.fsdp import MixedPrecisionPolicy
 from kt_kernel.sft import get_kt_named_trainable_params
 from ktrl.configs.recipe import architecture_spec, load_plan
 from ktrl.trainer.grpo import policy_loss_sum, sampling_temperature
-from .actor_update import TokenLogProbs
+from .logprob import TokenLogProbs
 from . import checkpoint_context
 from .gradient_accumulation import GradientAccumulationTrainerMixin
 

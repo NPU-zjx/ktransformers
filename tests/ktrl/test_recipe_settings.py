@@ -204,12 +204,8 @@ class TemperedLogProbTest(unittest.TestCase):
 
     def test_single_turn(self):
         import torch
-        # Execute only this class: importing the module requires CUDA builds of kt_kernel.
-        tree = ast.parse((ROOT / ACTOR_ENTRIES[0]).read_text(encoding="utf-8"))
-        node, = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TokenLogProbs"]
-        scope = {"torch": torch}
-        exec(compile(ast.Module([node], []), ACTOR_ENTRIES[0], "exec"), scope)
-        self.check(scope["TokenLogProbs"].apply, torch)
+        from ktrl.workers.engine.fsdp.logprob import TokenLogProbs
+        self.check(TokenLogProbs.apply, torch)
 
 
 if __name__ == "__main__":

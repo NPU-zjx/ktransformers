@@ -10,8 +10,7 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from torch.utils.data import Dataset, SequentialSampler
-from ktrl.trainer.ppo_schedule import schedule
+from torch.utils.data import SequentialSampler
 from ktrl.trainer.resume import verify_actor_resume
 import transformers
 from transformers import Trainer, TrainerCallback, TrainingArguments
@@ -26,6 +25,7 @@ from ktrl.trainer.gradient_audit import watch_loss_scale, gradient_snapshot, ver
 from ktrl.trainer.master_adamw import MasterAdamW
 from ktrl.trainer.update_profile import UpdateStepProfiler
 from . import checkpoint_context
+from .actor_batch import FixedRows, collate, validate_rows
 from .cpu_residency import (
     transition_bf16_compute,
     transition_gradients,
@@ -44,6 +44,7 @@ from ktrl.weights.projection_stream import (
 )
 from .gradient_accumulation import GradientAccumulationTrainerMixin
 from .joint_clip import clip_grad_norm_joint_sumsq, resolve_rank_local_parameters
+from .logprob import TokenLogProbs
 from .residency import GPUStateParking, release_cuda_gradients, release_unused_router_weights
 from .train_breakdown import TrainBreakdownProfiler
 
@@ -56,76 +57,6 @@ def save(path, data):
         handle.flush()
         os.fsync(handle.fileno())
     temp.replace(path)
-
-
-class FixedRows(Dataset):
-    def __init__(self, folder):
-        audit = json.loads((folder / "batch-audit.json").read_text())
-        raw = (folder / "fixed-rows.json").read_bytes()
-        if hashlib.sha256(raw).hexdigest() != audit["fixed_sha256"]:
-            raise ValueError("fixed batch changed since the GRPO audit")
-        self.rows = json.loads(raw)
-        self.valid_tokens = sum(len(r["response"]) for r in self.rows)
-        assert self.valid_tokens == audit["valid_response_tokens"]
-
-    def configure(self, plan, round_index=1):
-        self.entries = schedule(self.rows, plan["actor"]["minibatch_responses"],
-            plan["actor"]["ppo_epochs"], shuffle=plan["actor"]["shuffle"],
-            seed=plan["actor"]["data_loader_seed"] + round_index - 1)
-
-    def __len__(self):
-        return len(self.entries) if hasattr(self, "entries") else len(self.rows)
-
-    def __getitem__(self, index):
-        if not hasattr(self, "entries"):
-            return self.rows[index]
-        i, epoch, mini, tokens = self.entries[index]
-        return dict(self.rows[i], ppo_epoch=epoch, minibatch=mini, loss_tokens=tokens)
-
-
-def collate(rows):
-    row, = rows
-    return {"input_ids": torch.tensor([row["prompt"] + row["response"]]),
-            "advantage": torch.tensor(row["advantage"], dtype=torch.float32),
-            "response_length": len(row["response"]), "uid": row["uid"],
-            "rollout_logprobs": torch.tensor(row.get('rollout_logprobs',[]),dtype=torch.float32),
-            "policy_version": row.get('policy_version'),
-            "loss_tokens": row.get("loss_tokens"), "ppo_epoch": row.get("ppo_epoch"),
-            "minibatch": row.get("minibatch")}
-
-
-class TokenLogProbs(torch.autograd.Function):
-    """Categorical log probabilities with bounded FP32 softmax workspace."""
-
-    @staticmethod
-    def forward(ctx, logits, labels, temperature=1.0):
-        ctx.save_for_backward(logits, labels)
-        ctx.temperature = temperature
-        result = torch.empty(labels.shape, device=logits.device, dtype=torch.float32)
-        for start in range(0, labels.numel(), 128):
-            part = slice(start, start + 128)
-            block = logits[part].float()
-            if temperature != 1.0:
-                block = block / temperature
-            result[part] = block.gather(1, labels[part, None]).squeeze(1) - block.logsumexp(-1)
-        return result
-
-    @staticmethod
-    def backward(ctx, derivative):
-        logits, labels = ctx.saved_tensors
-        grad = torch.empty_like(logits)
-        for start in range(0, labels.numel(), 128):
-            part = slice(start, start + 128)
-            block = logits[part].float()
-            if ctx.temperature != 1.0:
-                block = block / ctx.temperature
-            block = -block.softmax(-1)
-            # d log p(label) / d logits = (one_hot(label) - softmax(logits / T)) / T.
-            block.scatter_add_(1, labels[part, None], torch.ones_like(derivative[part, None]))
-            if ctx.temperature != 1.0:
-                block = block / ctx.temperature
-            grad[part].copy_(block * derivative[part, None])
-        return grad, None, None
 
 
 def local_tensor(tensor):
@@ -841,7 +772,7 @@ class GRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
         def token_logp():
             logits = model(input_ids=ids, use_cache=False, logits_to_keep=n+1).logits[0,:-1]
             return TokenLogProbs.apply(logits, targets, sampling_temperature(self.evidence.plan))
-        mask = torch.ones_like(targets, dtype=torch.bool)
+        mask = inputs["response_mask"].to(ids.device)
         weights, mask, denom = loss_terms(self, inputs, old, mask)
         tb = getattr(self, "train_breakdown", None)
         self.evidence.event("actor_forward_start", uid=uid)
@@ -1026,14 +957,6 @@ class GRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
                 up.meta["clip_gpu_max_reserved_before"] = gpu_max_resv_before
                 up.meta["clip_gpu_max_reserved_after"] = gpu_max_resv_after
         return value
-
-
-def validate_rows(dataset, plan):
-    assert len(dataset.rows) == plan["inputs"]["responses_per_update"]
-    assert plan["actor"]["minibatch_responses"] // plan["actor"]["world_size"] == plan["gradient_accumulation_steps"]
-    for row in dataset.rows:
-        assert 0 < len(row["response"]) <= plan["inputs"]["max_response_tokens"]
-        assert len(row["prompt"]) + len(row["response"]) <= plan["inputs"]["context_length"]
 
 
 def main(config_path, batch_dir, folder, restore_from=None, resume_training=False,

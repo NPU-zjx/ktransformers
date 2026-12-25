@@ -15,14 +15,13 @@ import argparse
 import hashlib
 import json
 import os
-import random
 import time
 from datetime import timedelta
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from torch.utils.data import Dataset, SequentialSampler
+from torch.utils.data import SequentialSampler
 import transformers
 from transformers import Trainer, TrainerCallback, TrainingArguments
 from kt_kernel.sft import get_kt_named_trainable_params, get_kt_rank_local_parameter_names
@@ -40,6 +39,7 @@ from ktrl.trainer.multiturn.observer import (
     start_actor_allocator_observer,
 )
 from ktrl.workers.engine.fsdp import checkpoint_context
+from ktrl.workers.engine.fsdp.actor_batch import FixedRows, collate, validate_rows
 from ktrl.workers.engine.fsdp.bounded_model_save import save_bounded_model
 from ktrl.workers.engine.fsdp.cpu_residency import (
     transition_bf16_compute,
@@ -79,99 +79,10 @@ def local_tensor(tensor):
     return tensor.to_local() if hasattr(tensor, "to_local") else tensor
 
 
-def masked_schedule(rows, minibatch_responses, epochs, *, shuffle=False, seed=42):
-    if not rows or len(rows) % minibatch_responses:
-        raise ValueError("Rollout batch must contain whole PPO minibatches")
-    result = []
-    for epoch in range(epochs):
-        order = list(range(len(rows)))
-        if shuffle:
-            random.Random(seed + epoch).shuffle(order)
-        for mini, start in enumerate(range(0, len(order), minibatch_responses)):
-            indices = order[start : start + minibatch_responses]
-            tokens = sum(
-                sum(int(m) for m in rows[i]["response_mask"]) if "response_mask" in rows[i] else len(rows[i]["response"])
-                for i in indices
-            )
-            if tokens <= 0:
-                raise ValueError("Empty masked response minibatch")
-            result.extend((i, epoch, mini, tokens) for i in indices)
-    return result
-
-
-class MaskedFixedRows(Dataset):
-    def __init__(self, folder: Path):
-        audit = json.loads((folder / "batch-audit.json").read_text(encoding="utf-8"))
-        raw = (folder / "fixed-rows.json").read_bytes()
-        if hashlib.sha256(raw).hexdigest() != audit["fixed_sha256"]:
-            raise ValueError("fixed batch changed since the GRPO audit")
-        self.rows = json.loads(raw)
-        self.audit = audit
-        self.valid_tokens = sum(
-            sum(int(m) for m in r["response_mask"]) if "response_mask" in r else len(r["response"])
-            for r in self.rows
-        )
-        assert self.valid_tokens == audit["valid_response_tokens"], (
-            f"valid_tokens={self.valid_tokens} != audit={audit['valid_response_tokens']}"
-        )
-
-    def configure(self, plan, round_index: int = 1):
-        self.entries = masked_schedule(
-            self.rows,
-            plan["actor"]["minibatch_responses"],
-            plan["actor"]["ppo_epochs"],
-            shuffle=plan["actor"]["shuffle"],
-            seed=plan["actor"]["data_loader_seed"] + round_index - 1,
-        )
-
-    def __len__(self):
-        return len(self.entries) if hasattr(self, "entries") else len(self.rows)
-
-    def __getitem__(self, index):
-        if not hasattr(self, "entries"):
-            return self.rows[index]
-        i, epoch, mini, tokens = self.entries[index]
-        return dict(self.rows[i], ppo_epoch=epoch, minibatch=mini, loss_tokens=tokens)
-
-
-def collate(rows):
-    (row,) = rows
-    resp = row["response"]
-    mask = row.get("response_mask")
-    if mask is None:
-        mask = [1] * len(resp)
-    if len(mask) != len(resp):
-        raise ValueError(f"response_mask length {len(mask)} != response length {len(resp)}")
-    return {
-        "input_ids": torch.tensor([row["prompt"] + resp], dtype=torch.long),
-        "advantage": torch.tensor(row["advantage"], dtype=torch.float32),
-        "response_length": len(resp),
-        "response_mask": torch.tensor(mask, dtype=torch.bool),
-        "uid": row["uid"],
-        "rollout_logprobs": torch.tensor(row.get("rollout_logprobs", []), dtype=torch.float32),
-        "policy_version": row.get("policy_version"),
-        "loss_tokens": row.get("loss_tokens"),
-        "ppo_epoch": row.get("ppo_epoch"),
-        "minibatch": row.get("minibatch"),
-    }
-
-
-def validate_rows(dataset: MaskedFixedRows, plan: dict) -> None:
-    assert len(dataset.rows) == plan["inputs"]["responses_per_update"]
-    assert plan["actor"]["minibatch_responses"] // plan["actor"]["world_size"] == plan["gradient_accumulation_steps"]
-    for row in dataset.rows:
-        n = len(row["response"])
-        assert 0 < n <= plan["inputs"]["max_response_tokens"]
-        assert len(row["prompt"]) + n <= plan["inputs"]["context_length"]
-        if "response_mask" in row:
-            assert len(row["response_mask"]) == n
-            assert all(m in (0, 1) for m in row["response_mask"])
-
-
 class FormalActorCallback(TrainerCallback):
     """Lightweight formal callback: phase timings, allocator phase markers, optional T5 smoke param check."""
 
-    def __init__(self, folder: Path, dataset: MaskedFixedRows, start_step: int = 0, allocator_adapter=None):
+    def __init__(self, folder: Path, dataset: FixedRows, start_step: int = 0, allocator_adapter=None):
         self.out = folder
         self.data = dataset
         self.start_step = start_step
@@ -491,10 +402,10 @@ class FormalActorCallback(TrainerCallback):
             restore_s = time.monotonic() - t_res0
             self.set_allocator_phase("after_to")
 
-            dataset = MaskedFixedRows(next_round / "batch")
+            dataset = FixedRows(next_round / "batch")
             validate_rows(dataset, self.plan)
             self.round_index += 1
-            self.data.rows, self.data.valid_tokens, self.data.audit = dataset.rows, dataset.valid_tokens, dataset.audit
+            self.data.rows, self.data.valid_tokens = dataset.rows, dataset.valid_tokens
             self.data.configure(self.plan, self.round_index)
             self.out = next_round / "actor"
             (self.out / "old_logp").mkdir(exist_ok=True)
@@ -820,7 +731,7 @@ def main(
         if obs_dir:
             allocator_adapter, _ = start_actor_allocator_observer(profiles_dir, Path(obs_dir))
 
-    dataset = MaskedFixedRows(batch_dir)
+    dataset = FixedRows(batch_dir)
     validate_rows(dataset, plan)
     start_step = json.loads((restore_from / "trainer_state.json").read_text())["global_step"] if resume_training else 0
     evidence = FormalActorCallback(folder, dataset, start_step, allocator_adapter=allocator_adapter)
