@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from ktrl.weights.publication_hash import projection_digests, resolve_hash_workers
-from ktrl.weights.benchmark_hash import probe, recommend, candidate_workers
+from ktrl.checks.benchmark_hash import probe, recommend, candidate_workers
 from ktrl.workers.engine.fsdp.config import plan_actor
 
 
@@ -87,7 +87,7 @@ class HashConfigurationTests(unittest.TestCase):
     def test_recommend_fewer_threads_within_five_percent(self):
         self.assertEqual(recommend([{'workers': 2, 'median_seconds': 1.04},
                                     {'workers': 4, 'median_seconds': 1.0}]), 2)
-        with patch('ktrl.weights.benchmark_hash.available_cpus', return_value=24):
+        with patch('ktrl.checks.benchmark_hash.available_cpus', return_value=24):
             self.assertEqual(candidate_workers(32), [1, 2, 4, 8, 16, 24])
 
     def test_readonly_probe_and_cli_no_model_runtime(self):
@@ -112,7 +112,7 @@ class Guard:
   if name.split('.')[0] in ('torch','transformers','accelerate','kt_kernel'):
    raise AssertionError('runtime import: '+name)
 sys.meta_path.insert(0,Guard())
-runpy.run_module('ktrl.weights.benchmark_hash',run_name='__main__')'''
+runpy.run_module('ktrl.checks.benchmark_hash',run_name='__main__')'''
             report = folder/'report.json'
             command = [sys.executable, '-B', '-c', script, '--model-dir', directory,
                        '--out', str(report), '--workers', '1', '2', '--sample-mib', '1',

@@ -1,1 +1,1 @@
-"""Multi-turn SevenTask integration for KTRL (Phase 4 K4-0)."""
+"""Multi-turn training: environment rollout, token stitching and the multi-turn Actor."""

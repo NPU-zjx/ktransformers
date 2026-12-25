@@ -113,7 +113,7 @@ class WiringTest(unittest.TestCase):
         self.assertEqual((len(single), len(checked)), (3, 2))
         call, = self.calls(ACTOR_ENTRIES[1], "compute_chunked_response_logprobs")
         self.assertIn("sampling_temperature", ast.unparse(call))
-        call, = [c for c in self.calls("ktrl/workers/engine/fsdp/gradient_probe.py", "apply")
+        call, = [c for c in self.calls("ktrl/checks/gradient_probe.py", "apply")
                  if ast.unparse(c.func) == "TokenLogProbs.apply"]
         self.assertIn("sampling_temperature", ast.unparse(call))
 

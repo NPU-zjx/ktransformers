@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import torch
 from transformers import Trainer, TrainingArguments, TrainerCallback
-from ktrl.trainer.gradient_audit import watch_loss_scale
+from ktrl.workers.engine.fsdp.diagnostics.gradient_audit import watch_loss_scale
 
 
 def main(out):

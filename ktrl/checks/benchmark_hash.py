@@ -9,7 +9,7 @@ import platform
 import statistics
 import time
 
-from .publication_hash import MAX_HASH_WORKERS, projection_digests, validate_workers
+from ktrl.weights.publication_hash import MAX_HASH_WORKERS, projection_digests, validate_workers
 
 
 def available_cpus():

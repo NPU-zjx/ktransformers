@@ -8,7 +8,7 @@ import torch
 
 from ktrl.configs.fields import uniform_placement
 from ktrl.trainer.cpu_thread_scope import cpu_intraop_threads
-from ktrl.trainer.gradient_audit import (
+from ktrl.workers.engine.fsdp.diagnostics.gradient_audit import (
     check_gradient_structure,
     gradient_snapshot,
     verify_clip,
@@ -20,7 +20,7 @@ from ktrl.trainer.master_adamw import (
     assert_compute_copy_sampled,
     probe_cpu_fused_adamw,
 )
-from ktrl.trainer.update_profile import UpdateStepProfiler
+from ktrl.workers.engine.fsdp.diagnostics.update_profile import UpdateStepProfiler
 from ktrl.workers.engine.fsdp.config import plan_actor
 
 

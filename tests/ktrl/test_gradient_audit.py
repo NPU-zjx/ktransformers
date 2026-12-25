@@ -1,6 +1,6 @@
 import unittest
 import torch
-from ktrl.trainer.gradient_audit import watch_loss_scale, gradient_snapshot, verify_clip
+from ktrl.workers.engine.fsdp.diagnostics.gradient_audit import watch_loss_scale, gradient_snapshot, verify_clip
 
 
 class GradientAuditTest(unittest.TestCase):

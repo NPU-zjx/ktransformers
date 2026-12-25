@@ -13,7 +13,7 @@ from accelerate import Accelerator, FullyShardedDataParallelPlugin
 from torch.distributed.fsdp import MixedPrecisionPolicy
 from transformers import Trainer, TrainerCallback, TrainingArguments
 
-from ktrl.trainer.gradient_audit import gradient_snapshot, verify_clip
+from ktrl.workers.engine.fsdp.diagnostics.gradient_audit import gradient_snapshot, verify_clip
 from ktrl.trainer.master_adamw import MasterAdamW
 
 

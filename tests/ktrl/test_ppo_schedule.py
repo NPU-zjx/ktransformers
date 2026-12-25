@@ -1,6 +1,6 @@
 import unittest
 import torch
-from ktrl.trainer.ppo_schedule import schedule
+from ktrl.workers.engine.fsdp.actor_batch import schedule
 from ktrl.trainer.grpo import policy_loss_sum
 
 

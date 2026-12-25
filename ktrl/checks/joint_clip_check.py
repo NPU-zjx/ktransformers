@@ -23,7 +23,7 @@ from kt_kernel.sft.amx import AMXSFTMoEWrapper
 from kt_kernel.sft.arch import MOEArchConfig
 from kt_kernel.sft.layer import KTMoELayerWrapper
 from ktrl.trainer.cpu_thread_scope import cpu_intraop_threads
-from ktrl.trainer.gradient_audit import gradient_snapshot, verify_clip, verify_clip_sampled
+from ktrl.workers.engine.fsdp.diagnostics.gradient_audit import gradient_snapshot, verify_clip, verify_clip_sampled
 from ktrl.trainer.master_adamw import MasterAdamW
 from ktrl.workers.engine.fsdp.joint_clip import clip_grad_norm_joint_sumsq
 

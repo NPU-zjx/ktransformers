@@ -8,7 +8,7 @@ from pathlib import Path
 from ktrl.configs.recipe import load_plan
 from ktrl.trainer.online_native import service,guard_gpu,resources,control_probe,drain_rollout
 from ktrl.trainer.online import save
-from .identity import build_manifest,validate_manifest
+from ktrl.weights.identity import build_manifest,validate_manifest
 
 
 @contextmanager

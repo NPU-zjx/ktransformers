@@ -9,7 +9,7 @@ from ktrl.workers.rollout.sglang.smoke import validate_response, verify_replays,
 class RolloutEvidenceTest(unittest.TestCase):
     def test_publication_fault_targets_rank_zero_and_restores_environment(self):
         import os
-        from ktrl.weights.publication_check import _publication_fault
+        from ktrl.checks.publication_check import _publication_fault
         from ktrl.weights.serving import _fault_matches
 
         keys = ("KTRL_PUB_FAULT_STAGE", "KTRL_PUB_FAULT_RANK")

@@ -2,6 +2,136 @@
 
 KTRL 在 KT 原生推理和微调能力上实现同步在线 GRPO。`ktrl run` 由同一个控制器驱动 KT-SGLang rollout、奖励和优势计算、FSDP2 Actor 更新及权重发布。
 
+## 目录
+
+训练主流程从 `python -m ktrl run` 进入 `trainer/online_native.py`，由它启动 `workers/` 里的生成和训练进程，再用 `weights/` 把新权重发布给生成服务。`checks/` 只供手动检查，训练不会用到。各目录的 `__init__.py` 是 Python 的包标记，只写一句目录说明。
+
+### `ktrl/`
+
+| 文件 | 作用 |
+|---|---|
+| `__main__.py` | 命令行入口：`python -m ktrl run` 训练，`python -m ktrl rollout` 只生成一次 |
+
+### `configs/`：读配置
+
+| 文件 | 作用 |
+|---|---|
+| `recipe.py` | 把 YAML 配方解析成完整的运行计划 |
+| `placement.py` | 决定每层多少专家放 GPU、多少放 CPU |
+| `fields.py` | 字段类型和取值范围的检查函数 |
+
+### `trainer/`：训练流程、算法和奖励
+
+| 文件 | 作用 |
+|---|---|
+| `online_native.py` | 主控制器：逐轮生成、打分、更新、发布 |
+| `online.py` | 启动主控制器，以及写 JSON 和记录阶段的小函数 |
+| `online_batch.py` | 选题，给回答打分，写出训练批次 |
+| `resume.py` | 断点续训前的核对 |
+| `precision_gate.py` | 可选门槛：核对源码、配方和验收证据没有变 |
+| `metrics.py` | 汇总每轮的奖励、loss 和训推差异 |
+| `phase_completion.py` | 等各卡的计时文件写完 |
+| `service_ports.py` | 给生成服务选端口 |
+| `grpo.py` | GRPO 优势、PPO 裁剪 loss、采样温度 |
+| `rollout_correction.py` | 训推概率差异的统计、重要性权重和拒绝采样 |
+| `ppo_scheduler.py` | 学习率调度和预热 |
+| `master_adamw.py` | 可保留 FP32 主权重的 AdamW |
+| `cpu_thread_scope.py` | 临时设置 CPU 线程数 |
+| `math_reward.py` | 数学题奖励 |
+| `qa_reward.py` | HotpotQA 问答奖励 |
+| `sql_reward.py` | SQL 执行奖励 |
+
+### `trainer/multiturn/`：多轮环境训练
+
+| 文件 | 作用 |
+|---|---|
+| `actor_entry.py` | 多轮 Actor 的启动入口和常驻流程 |
+| `rollout.py` | 和环境交互、生成多轮回答并打分 |
+| `continuous_token.py` | 把多轮对话拼成连续的 token 和 mask，移植自 veRL |
+| `chunked_logprob.py` | 分块计算长序列的 token 概率 |
+| `observer.py` | 显存采样和运行配置记录 |
+| `hf_export.py` | 导出标准 HuggingFace 权重 |
+
+### `workers/engine/fsdp/`：Actor
+
+| 文件 | 作用 |
+|---|---|
+| `actor_update.py` | 单轮 Actor 的启动入口和常驻流程 |
+| `actor_trainer.py` | 单轮和多轮共用的训练器：loss、优化器、裁剪、检查点 |
+| `actor_batch.py` | 批次的读取、校验、分批和拼接 |
+| `logprob.py` | 由完整 logits 计算 token 概率 |
+| `config.py` | 解析 Actor 的精度、显存和放置选项 |
+| `gradient_accumulation.py` | 每个微批后核对累积梯度 |
+| `gradient_parking.py` | 长微批期间把已累积的梯度暂时移出显存 |
+| `joint_clip.py` | GPU 参数和 CPU 专家按同一个范数裁剪 |
+| `hot_experts.py` | 训练时临时放到 GPU 的热专家 |
+| `residency.py` | 生成阶段把 GPU 训练状态移到 CPU |
+| `cpu_residency.py` | 生成阶段释放 CPU 端的梯度和专家权重，训练前恢复 |
+| `bounded_model_save.py` | 限制内存占用的模型权重导出 |
+| `restore.py` | 读回完整检查点并核对，不训练 |
+
+### `workers/engine/fsdp/diagnostics/`：Actor 的审计和计时
+
+| 文件 | 作用 |
+|---|---|
+| `gradient_audit.py` | 核对 loss 缩放和裁剪结果 |
+| `update_profile.py` | 裁剪和优化器各步骤的耗时 |
+| `train_breakdown.py` | 每个微批里注意力和专家层的耗时 |
+
+### `workers/rollout/sglang/`：生成
+
+| 文件 | 作用 |
+|---|---|
+| `config.py` | 解析生成服务的选项 |
+| `smoke.py` | 请求生成服务的客户端，以及 `ktrl rollout` 的单次生成检查 |
+| `request_seeds.py` | 让每个请求使用自己的随机种子 |
+
+### `workers/rollout/sglang/publication_worker/`：注入生成服务进程
+
+| 文件 | 作用 |
+|---|---|
+| `sitecustomize.py` | 生成服务启动时由 Python 自动加载，装上权重发布等钩子 |
+| `phase_hooks.py` | 可选：记录生成服务每个批次的耗时和显存 |
+
+### `weights/`：把新权重发布给生成服务
+
+| 文件 | 作用 |
+|---|---|
+| `serving.py` | 生成服务一侧：接收、写入、核对新权重 |
+| `projection_stream.py` | Actor 一侧：逐层传出 CPU 专家 |
+| `packed_projection.py` | 从打包存放的权重里取出单个专家 |
+| `gpu_projection.py` | 把专家写入生成服务的 GPU 位置 |
+| `nonexpert_shm.py` | 用共享内存传非专家权重 |
+| `checkpoint.py` | 从检查点读专家权重，交给推理加载器 |
+| `identity.py` | 每次发布的清单和校验 |
+| `publication_hash.py` | 多线程计算权重哈希 |
+| `publication_sync.py` | 分段写盘并回收页缓存 |
+| `publication_trace.py` | 可选：发布各步骤的耗时 |
+| `expert_verify.py` | 核对生成服务里的 CPU 专家与检查点一致 |
+| `graph_reuse.py` | 原地换权重时确认 CUDA Graph 还能用 |
+| `forward_trace.py` | 可选：固定提示词的前向记录 |
+
+### `checks/`：手动检查和性能测试
+
+用 `python -m ktrl.checks.<文件名>` 运行，多卡的用 `torchrun --module`。
+
+| 文件 | 作用 |
+|---|---|
+| `gradient_probe.py` | 全模型 KT 与纯 GPU 的梯度对照，不更新参数 |
+| `layer_check.py` | 单层专家反向的数值检查 |
+| `joint_clip_check.py` | 联合裁剪的完整验收 |
+| `clip_check.py` | 两卡裁剪范数是否精确 |
+| `scale_check.py` | loss 除以累积步数是否正确 |
+| `accumulation_check.py` | FP32 梯度累积是否正确 |
+| `verify_bf16_accumulation.py` | BF16 梯度累积、裁剪、更新和恢复 |
+| `probe_fsdp2_bf16_accum.py` | FSDP2 的 BF16 规约行为 |
+| `verify_actor_residency.py` | 训练状态移出再移回后是否一致 |
+| `seed_check.py` | 请求的随机种子是否不受批次和顺序影响 |
+| `publication_check.py` | 真实服务上的权重发布和故障恢复 |
+| `fixed_batch.py` | 冻结回放输入，核对记录的优势 |
+| `benchmark_actor_update.py` | CPU 上的裁剪和优化器性能 |
+| `benchmark_hash.py` | 权重哈希该用多少线程 |
+
 ## 当前状态（2026-11-27）
 
 Qwen3-30B-A3B 的同步在线 GRPO 已在四卡 RTX 4090 D 上完成 6 个在线批次，其中 5 个非零优势有效轮、10 次优化器更新，最终发布 v10。生成、SQL 奖励、整批冻结 old logp、minibatch 更新和权重发布由控制器自动串联。Actor 与优化器跨轮保留，rollout 阶段通过 parking 将 GPU 训练状态转移至 CPU，训练前恢复。

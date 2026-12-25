@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 
-from .grpo import outcome_advantages
+from ktrl.trainer.grpo import outcome_advantages
 
 
 def digest(path):

@@ -19,8 +19,8 @@ from ktrl.configs.recipe import architecture_spec, load_plan
 from ktrl.trainer.cpu_thread_scope import cpu_intraop_threads
 from ktrl.trainer.grpo import clip_options, policy_loss_sum, sampling_temperature
 from ktrl.trainer.rollout_correction import correction as correction_terms
-from ktrl.trainer.gradient_audit import watch_loss_scale, gradient_snapshot, verify_clip, verify_clip_sampled
-from ktrl.trainer.update_profile import UpdateStepProfiler
+from ktrl.workers.engine.fsdp.diagnostics.gradient_audit import watch_loss_scale, gradient_snapshot, verify_clip, verify_clip_sampled
+from ktrl.workers.engine.fsdp.diagnostics.update_profile import UpdateStepProfiler
 from . import checkpoint_context
 from .actor_batch import FixedRows, collate, validate_rows
 from .actor_trainer import BaseGRPOTrainer, save
@@ -39,7 +39,7 @@ from ktrl.weights.projection_stream import (
 )
 from .logprob import TokenLogProbs
 from .residency import GPUStateParking, local_tensor, release_cuda_gradients, release_unused_router_weights
-from .train_breakdown import TrainBreakdownProfiler
+from .diagnostics.train_breakdown import TrainBreakdownProfiler
 
 
 def validate_loss_math(device):

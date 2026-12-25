@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 import torch.utils.checkpoint as cp
 
-from ktrl.workers.engine.fsdp.train_breakdown import TrainBreakdownProfiler
+from ktrl.workers.engine.fsdp.diagnostics.train_breakdown import TrainBreakdownProfiler
 
 
 class _MockAttn(nn.Module):

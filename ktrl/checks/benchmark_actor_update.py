@@ -8,9 +8,9 @@ import time
 import torch
 
 from ktrl.trainer.cpu_thread_scope import cpu_intraop_threads
-from ktrl.trainer.gradient_audit import gradient_snapshot, verify_clip, verify_clip_sampled
+from ktrl.workers.engine.fsdp.diagnostics.gradient_audit import gradient_snapshot, verify_clip, verify_clip_sampled
 from ktrl.trainer.master_adamw import MasterAdamW, assert_compute_copy, probe_cpu_fused_adamw
-from ktrl.trainer.update_profile import UpdateStepProfiler
+from ktrl.workers.engine.fsdp.diagnostics.update_profile import UpdateStepProfiler
 from ktrl.workers.engine.fsdp.config import plan_update_optimization
 
 
