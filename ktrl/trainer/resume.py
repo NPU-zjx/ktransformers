@@ -63,9 +63,8 @@ def audit_log(checkpoint, rank):
     return path
 
 
-def verify_actor_resume(*, optimizer, samples, step, scheduler_epoch, plan,
-                        checkpoint, rank, previous_records=None):
-    """Check the restored state before backward. Only explicit disk audits read old logs."""
+def verify_optimizer_state(*, optimizer, samples, step, scheduler_epoch, plan):
+    """The scheduler and every Adam slot must belong to this optimizer step; samples must have Adam state."""
     if scheduler_epoch != step // plan["actor"]["optimizer_steps_per_rollout"]:
         raise ValueError("Resume scheduler epoch differs from optimizer step")
     if not optimizer.state:
@@ -77,6 +76,11 @@ def verify_actor_resume(*, optimizer, samples, step, scheduler_epoch, plan,
         if not {"step", "exp_avg", "exp_avg_sq"}.issubset(slots) or float(slots["step"]) != step:
             raise ValueError("Incomplete Adam state or mismatched optimizer step")
 
+
+def verify_actor_resume(*, optimizer, samples, step, scheduler_epoch, plan,
+                        checkpoint, rank, previous_records=None):
+    """Check the restored state before backward. Only explicit disk audits read old logs."""
+    verify_optimizer_state(optimizer=optimizer, samples=samples, step=step, scheduler_epoch=scheduler_epoch, plan=plan)
     if previous_records is not None:
         records, source = previous_records, "memory"
     elif plan.get("resume_audit", False):

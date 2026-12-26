@@ -233,6 +233,17 @@ class RoundsTest(unittest.TestCase):
                     self.assertIsNone(evidence.projection_checkpoint)
                     self.assertFalse(list(self.root.rglob("release-compute-ack-*")))
 
+    def test_nothing_is_exported_after_a_failed_publication(self):
+        for cls in ACTORS:
+            for round_index in (1, 2):  # Also in the last round.
+                with self.subTest(cls=cls.__name__, round_index=round_index):
+                    self.calls.clear()
+                    evidence = self.actor(cls, round_index=round_index)
+                    self.write("actor-stop.json", step=round_index, reason="publication_failed")
+                    self.assertTrue(self.end_step(evidence).should_training_stop)
+                    self.assertEqual(self.calls[-2:], ["cancel_projection_export", "cleanup_nonexpert_shm"])
+                    self.assertNotIn("before_exit", self.calls)
+
     def test_stop_while_waiting_for_the_next_batch(self):
         for cls in ACTORS:
             with self.subTest(cls=cls.__name__):

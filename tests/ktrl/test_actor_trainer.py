@@ -70,7 +70,7 @@ class SharedTrainerTest(unittest.TestCase):
 
     def test_shared_steps_are_defined_once(self):
         shared = ("_save_checkpoint", "create_optimizer", "create_scheduler", "_get_train_sampler",
-                  "freeze_old_logp", "compute_loss", "clip_gradients", "record_grad_norm")
+                  "freeze_old_logp", "compute_loss", "record_ratio", "clip_gradients", "record_grad_norm")
         for cls in TRAINERS:
             self.assertTrue(issubclass(cls, BaseGRPOTrainer))
             self.assertEqual([name for name in shared if name in vars(cls)], [], cls.__name__)
@@ -99,7 +99,7 @@ class SharedTrainerTest(unittest.TestCase):
 
     def test_observers_run_in_order_and_do_not_change_the_loss(self):
         expected = {GRPOTrainer: ["actor_forward_start", "ppo_ratio", "backward_start", "backward_loss_scale"],
-                    MultiturnGRPOTrainer: ["backward_start"]}
+                    MultiturnGRPOTrainer: ["ppo_ratio", "backward_start"]}
         results = []
         for cls in (BaseGRPOTrainer, *TRAINERS):
             trainer, logits = self.trainer(cls), self.logits.clone().requires_grad_()
@@ -121,8 +121,37 @@ class SharedTrainerTest(unittest.TestCase):
                 trainer.old_hashes["u0"] = "0" * 64
                 with self.assertRaisesRegex(RuntimeError, "Frozen old logp changed"):
                     trainer.compute_loss(self.logits, self.inputs(1.0))
-        with self.assertRaises(AssertionError):
-            self.trainer(GRPOTrainer).compute_loss(self.logits, self.inputs(1.0, policy_version="v2"))
+
+    def test_both_record_the_same_ratio(self):
+        low, high = 0.1, 1.0
+        ratio = (self.logp(self.logits) - self.old)[self.mask].exp()
+        self.assertTrue(((ratio > 1 + low) & (ratio < 1 + high)).any())  # Tells the two bounds apart.
+        for advantage in (1.5, -0.75):
+            outside = (ratio > 1 + high) if advantage > 0 else (ratio < 1 - low)  # Where clipping raises the loss.
+            for cls in TRAINERS:
+                with self.subTest(trainer=cls.__name__, advantage=advantage):
+                    trainer = self.trainer(cls, clip_ratio_low=low, clip_ratio_high=high)
+                    trainer.compute_loss(self.logits.clone().requires_grad_(), self.inputs(advantage))
+                    record = dict(trainer.evidence.events)["ppo_ratio"]
+                    self.assertEqual((record["uid"], record["optimizer_step"], record["tokens"]), ("u0", 3, len(ratio)))
+                    self.assertEqual(record["nonunit_tokens"], int((ratio != 1).sum()))
+                    for key, wanted in (("ratio_mean", ratio.mean()), ("ratio_min", ratio.min()), ("ratio_max", ratio.max()),
+                                        ("clip_fraction", outside.float().mean()), ("approx_kl", -ratio.log().mean())):
+                        self.assertAlmostEqual(record[key], wanted.item(), places=5, msg=key)
+                    trainer = self.trainer(cls)
+                    trainer.record_ratio(self.inputs(advantage), self.old, self.old, torch.zeros(12, dtype=torch.bool))
+                    self.assertEqual(trainer.evidence.events, [])
+
+    def test_responses_of_another_policy_are_rejected_before_any_forward(self):
+        for cls in TRAINERS:
+            for versions, accepted in ((("v3", "v3"), True), ((None, "v3"), True), (("v3", "v2"), False), (("v4", "v4"), False)):
+                with self.subTest(trainer=cls.__name__, versions=versions):
+                    trainer = self.trainer(cls)
+                    trainer.train_dataset = SimpleNamespace(rows=[
+                        dict(uid=f"u{i}", policy_version=version) for i, version in enumerate(versions)])
+                    model = SimpleNamespace(eval=lambda: (_ for _ in ()).throw(InterruptedError))  # First use of the model.
+                    with self.assertRaisesRegex(*((InterruptedError, "") if accepted else (RuntimeError, "Actor is at v3.*u1"))):
+                        trainer.freeze_old_logp(model)
 
     def test_native_clipping_stays_available(self):
         parameter = torch.nn.Parameter(torch.zeros(4))

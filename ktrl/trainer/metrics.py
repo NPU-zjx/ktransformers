@@ -63,7 +63,7 @@ def batch_metrics(out, path):
         loss=sum(losses) / (world * gas * accepted.get("updates", 1)),
         optimizer_steps=accepted.get("updates", 1),
         loss_by_optimizer_step={str(k+1):sum(v)/(world*gas) for k,v in losses_by_step.items()},
-        ratio_nonunit_tokens=sum(e["nonunit_tokens"] for e in ratios),
+        ratio_nonunit_tokens=sum(e["nonunit_tokens"] for e in ratios) if ratios else None,
         ratio_clip_fraction=(sum(e["clip_fraction"]*e["tokens"] for e in ratios)/sum(e["tokens"] for e in ratios) if ratios else None),
         grad_norm=read_json(actor / "preoptimizer-rank0.json")["grad_norm_preclip"],
         token_mean_abs_actor_rollout_logp_diff=(

@@ -66,6 +66,22 @@ class BaseGRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
     def after_old_logp_frozen(self):
         """After every old log probability of the rollout batch is on disk."""
 
+    def record_ratio(self, inputs, current, old, mask):
+        """Log how far the policy has moved from the frozen one on the trained tokens of a response."""
+        delta = (current.detach() - old)[mask]
+        if delta.numel():
+            clip = clip_options(self.evidence.plan)
+            ratio = delta.clamp(-20, 20).exp()
+            advantage = inputs["advantage"]
+            plain = -advantage * ratio
+            clipped = -advantage * ratio.clamp(1 - clip["clip_low"], 1 + clip["clip_high"])
+            self.evidence.event("ppo_ratio", uid=inputs["uid"], optimizer_step=self.state.global_step,
+                ppo_epoch=inputs["ppo_epoch"], minibatch=inputs["minibatch"],
+                tokens=delta.numel(), ratio_mean=ratio.mean().item(), ratio_min=ratio.min().item(),
+                ratio_max=ratio.max().item(), nonunit_tokens=int((ratio != 1).sum()),
+                clip_fraction=(clipped > plain).float().mean().item(),
+                approx_kl=-delta.mean().item())
+
     @profiled("actor_checkpoint_export")
     def _save_checkpoint(self, model, trial):
         started = time.monotonic()
@@ -143,6 +159,11 @@ class BaseGRPOTrainer(GradientAccumulationTrainerMixin, Trainer):
 
     def freeze_old_logp(self, model):
         """Compute every trajectory at the same pre-update policy, once per rollout."""
+        policy = f"v{self.evidence.start_step}"
+        stale = {row["uid"]: row["policy_version"] for row in self.train_dataset.rows
+                 if row.get("policy_version") not in (None, policy)}
+        if stale:
+            raise RuntimeError(f"The Actor is at {policy}, but other policies generated these responses: {stale}")
         folder = self.evidence.out / "old_logp"
         self.old_hashes = {}
         model.eval()

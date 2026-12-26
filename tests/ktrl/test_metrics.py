@@ -39,6 +39,14 @@ class MetricsTest(unittest.TestCase):
             self.assertEqual(actual["answer_accuracy"], 0.5)
             self.assertEqual(actual["at_output_limit_fraction"], 0.5)
             self.assertAlmostEqual(actual["token_mean_abs_actor_rollout_logp_diff"], 0.25)
+            self.assertIsNone(actual["ratio_nonunit_tokens"])  # Not recorded is not the same as unchanged.
+            self.assertIsNone(actual["ratio_clip_fraction"])
+            for rank, (tokens, nonunit, fraction) in enumerate(((1, 0, 0.0), (3, 2, 1.0))):
+                with (current / "actor" / f"events-rank{rank}.jsonl").open("a", encoding="utf-8") as stream:
+                    stream.write("\n" + json.dumps(dict(phase="ppo_ratio", tokens=tokens, nonunit_tokens=nonunit,
+                                                        clip_fraction=fraction)))
+            actual = batch_metrics(root, current)
+            self.assertEqual((actual["ratio_nonunit_tokens"], actual["ratio_clip_fraction"]), (2, 0.75))
 
             (current / "skipped.json").touch()
             skipped = batch_metrics(root, current)

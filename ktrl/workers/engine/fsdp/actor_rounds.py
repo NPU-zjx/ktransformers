@@ -110,6 +110,14 @@ class ResidentCallback(TrainerCallback):
         assert policy.reduce_dtype == getattr(torch, actor["mixed_precision_policy"]["reduce_dtype"])
         return owned, shards
 
+    def sample_parameters(self, shards):
+        """One expert tensor on the rank that owns them, one router and one attention shard, as (role, name, parameter)."""
+        samples = [("cpu_expert", *self.cpu_parameters[0])] if self.cpu_parameters else []
+        samples.append(("gpu_router", *next(
+            (n, p) for n, p in shards if ".layers." in n and n.endswith(".mlp.gate.weight"))))
+        samples.append(("gpu_attention", *next((n, p) for n, p in shards if ".self_attn.q_proj.weight" in n)))
+        return samples
+
     def resume_compute(self, model, optimizer):
         """Rebuild the CPU copy that the expert forward and backward read."""
         actor = self.plan["actor"]
@@ -165,8 +173,11 @@ class ResidentCallback(TrainerCallback):
             control.should_training_stop, control.should_save = True, self.save_on_exit
             return control
         self._export_round(model)
-        outcome = self._handle_post_publication_release(model, self.trainer)
-        if outcome == "stop" or self.round_index == self.resident_rounds:
+        if self._handle_post_publication_release(model, self.trainer) == "stop":
+            # The publication failed. Exporting now would hide that error behind one about the unreleased compute copy.
+            control.should_training_stop = True
+            return control
+        if self.round_index == self.resident_rounds:
             self.before_exit(model, state)
             control.should_training_stop = True
             return control

@@ -1,13 +1,16 @@
-"""CPU regression for the single-turn Actor's pre-backward resume checks."""
+"""CPU regression for the pre-backward resume checks of both Actors."""
 import json
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 from ktrl.trainer.master_adamw import MasterAdamW
+from ktrl.trainer.multiturn.actor_entry import FormalActorCallback
 from ktrl.trainer.resume import check_resume_proof, verify_actor_resume
 
 
@@ -117,3 +120,55 @@ class ActorResumeTest(unittest.TestCase):
         self.optimizer.state.clear()
         with self.assertRaisesRegex(ValueError, "nonempty Adam"):
             self.verify()
+
+
+class MultiturnResumeTest(unittest.TestCase):
+    """The multi-turn Actor checks the state it continues from, whether it came from disk or stayed in memory."""
+
+    def setUp(self):
+        self.model = torch.nn.ParameterDict({
+            name: torch.nn.Parameter(torch.ones(4, dtype=torch.bfloat16)) for name in ("expert", "gate", "q_proj")})
+        self.optimizer = MasterAdamW(self.model.parameters(), cpu_parameters=list(self.model.values()), cpu_threads=1, lr=0.01)
+        for _ in range(4):
+            self.optimizer.zero_grad()
+            sum(p.float().square().sum() for p in self.model.values()).backward()
+            self.optimizer.step()
+        self.model._kt_wrappers = []
+
+    def begin(self, step=4, epoch=2, optimizer=None):
+        """Run on_train_begin; return whether it got as far as the old log probabilities."""
+        calls = []
+        with tempfile.TemporaryDirectory() as folder, patch("torch.distributed.get_rank", return_value=0):
+            actor = FormalActorCallback(Path(folder), None, step)
+        actor.plan = dict(actor=dict(optimizer_steps_per_rollout=2))
+        actor.cpu_parameters = [("kt.layers.0.experts.base.gate_proj", self.model["expert"])]
+        actor.check_model = lambda model, state: ([], [
+            ("model.layers.0.self_attn.q_proj.weight", self.model["q_proj"]), ("model.layers.0.mlp.gate.weight", self.model["gate"])])
+        actor.event = lambda *a, **k: None
+        actor.trainer = SimpleNamespace(lr_scheduler=SimpleNamespace(last_epoch=epoch), freeze_old_logp=calls.append)
+        try:
+            actor.on_train_begin(None, SimpleNamespace(global_step=step), None, self.model, optimizer or self.optimizer)
+        finally:
+            self.reached = bool(calls)
+        return self.reached
+
+    def test_matching_state_is_accepted(self):
+        self.assertTrue(self.begin())
+
+    def test_a_new_run_has_nothing_to_check(self):
+        self.assertTrue(self.begin(step=0, epoch=0, optimizer=SimpleNamespace(state={})))
+
+    def test_wrong_state_stops_before_any_forward(self):
+        def rejected(message, **kwargs):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.begin(**kwargs)
+            self.assertFalse(self.reached)
+
+        rejected("scheduler", epoch=1)
+        rejected("optimizer step", step=6, epoch=3)
+        rejected("nonempty Adam", optimizer=SimpleNamespace(state={}))
+        for name in ("expert", "gate", "q_proj"):
+            state = {p: slots for p, slots in self.optimizer.state.items() if p is not self.model[name]}
+            rejected("missing Adam state", optimizer=SimpleNamespace(state=state))
+        del self.optimizer.state[self.model["gate"]]["exp_avg_sq"]
+        rejected("Incomplete Adam")

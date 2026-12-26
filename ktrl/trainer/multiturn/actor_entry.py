@@ -28,6 +28,7 @@ from ktrl.trainer.multiturn.observer import (
     resolve_profiles_dir,
     start_actor_allocator_observer,
 )
+from ktrl.trainer.resume import verify_optimizer_state
 from ktrl.workers.engine.fsdp.actor_batch import FixedRows
 from ktrl.workers.engine.fsdp.actor_rounds import ResidentCallback
 from ktrl.workers.engine.fsdp.actor_setup import (
@@ -64,7 +65,11 @@ class FormalActorCallback(ResidentCallback):
 
     def on_train_begin(self, args, state, control, model, optimizer, **kwargs):
         trainer = self.trainer
-        self.check_model(model, state)
+        _, shards = self.check_model(model, state)
+        if self.start_step:
+            verify_optimizer_state(
+                optimizer=optimizer, samples={name: p for _, name, p in self.sample_parameters(shards)},
+                step=self.start_step, scheduler_epoch=trainer.lr_scheduler.last_epoch, plan=self.plan)
         expert_layers, cpu = len(model._kt_wrappers), self.cpu_parameters
         if self.plan.get("multiturn", {}).get("verify_param_change", False):
             self._smoke_param_before = self._snapshot_smoke_params(model)
@@ -168,6 +173,7 @@ class MultiturnGRPOTrainer(BaseGRPOTrainer):
         )
 
     def before_backward(self, inputs, loss, current, old, mask):
+        self.record_ratio(inputs, current, old, mask)
         masked_count = int(mask.sum().item())
         self.evidence.event(
             "backward_start",

@@ -50,7 +50,7 @@ def validate_loss_math(device):
 
 
 class Evidence(ResidentCallback):
-    """Single-turn rounds: strict controller messages plus parameter samples, probes and restore proofs."""
+    """Single-turn rounds: parameter samples, probes and restore proofs on top of the shared checks."""
     save_on_exit = True
 
     def __init__(self, folder, dataset, start_step=0):
@@ -82,10 +82,7 @@ class Evidence(ResidentCallback):
                 raise RuntimeError(f"FSDP claimed a real expert parameter: {n}")
         membership = {id(p) for group in optimizer.param_groups for p in group["params"]}
         assert all(id(p) in membership for _, p in owned)
-        gpu_names = [next((n,p) for n,p in shards if ".layers." in n and n.endswith(".mlp.gate.weight")),
-                     next((n,p) for n,p in shards if ".self_attn.q_proj.weight" in n)]
-        self.samples = [("cpu_expert", *cpu[0])] if cpu else []
-        self.samples.extend((role,n,p) for role,(n,p) in zip(("gpu_router","gpu_attention"),gpu_names))
+        self.samples = self.sample_parameters(shards)
         if self.start_step:
             proof = verify_actor_resume(
                 optimizer=optimizer, samples={name: p for _, name, p in self.samples},
@@ -396,8 +393,6 @@ class GRPOTrainer(BaseGRPOTrainer):
         self.evidence.event('backward_loss_scale', **record)
 
     def before_forward(self, inputs):
-        if inputs["policy_version"] is not None:
-            assert inputs["policy_version"] == f"v{self.evidence.start_step}"
         self.evidence.event("actor_forward_start", uid=inputs["uid"])
         tb = getattr(self, "train_breakdown", None)
         if tb is not None:
@@ -418,19 +413,7 @@ class GRPOTrainer(BaseGRPOTrainer):
 
     def before_backward(self, inputs, loss, current, old, mask):
         uid, current = inputs["uid"], current.detach()
-        delta = (current - old)[mask]
-        if delta.numel():
-            clip = clip_options(self.evidence.plan)
-            ratio = delta.clamp(-20, 20).exp()
-            advantage = inputs["advantage"]
-            plain = -advantage * ratio
-            clipped = -advantage * ratio.clamp(1 - clip["clip_low"], 1 + clip["clip_high"])
-            self.evidence.event("ppo_ratio", uid=uid, optimizer_step=self.state.global_step,
-                ppo_epoch=inputs["ppo_epoch"], minibatch=inputs["minibatch"],
-                tokens=delta.numel(), ratio_mean=ratio.mean().item(), ratio_min=ratio.min().item(),
-                ratio_max=ratio.max().item(), nonunit_tokens=int((ratio != 1).sum()),
-                clip_fraction=(clipped > plain).float().mean().item(),
-                approx_kl=-delta.mean().item())
+        self.record_ratio(inputs, current, old, mask)
         watch_loss_scale(loss, self.current_gradient_accumulation_steps, self.record_scale)
         self.evidence.event("backward_start", uid=uid, loss=loss.detach().item(), optimizer_step=self.state.global_step,
                             old_new_max=(current - old).abs().max().item())
