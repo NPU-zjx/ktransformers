@@ -65,15 +65,6 @@ class ResidentCallback(TrainerCallback):
     def detail(self, phase, **fields):
         """Residency details that only the single-turn Actor logs."""
 
-    def check_stop(self, stop):
-        """Validate the controller's stop message."""
-
-    def check_release(self, request, action):
-        """Validate the controller's release message."""
-
-    def check_ready(self, ready):
-        """Validate the controller's message that the next batch is ready."""
-
     def before_gradients_retired(self, model):
         """Last point of a round at which the CPU gradients are still in memory."""
 
@@ -127,6 +118,36 @@ class ResidentCallback(TrainerCallback):
         return transition_packed_pool(
             model, optimizer, resume=True, expect_mode=packed_page_mode(self.plan), threads=actor["bf16_restore_threads"],
             audit_mode=actor.get("update_optimization", {}).get("compute_copy_audit_mode", "full"))
+
+    # Controller messages: a stale or misdirected one must fail before it changes any state.
+    def check_stop(self, stop):
+        if stop.get("step") != self.round_index:
+            raise RuntimeError(f"Controller stop refers to a different Actor step: {stop} vs round {self.round_index}")
+
+    def check_ready(self, ready):
+        if ready.get("step") != self.round_index + 1:
+            raise RuntimeError(f"Controller released the wrong Actor step: {ready} after round {self.round_index}")
+
+    def check_release(self, request, action):
+        requests = [None] * dist.get_world_size()
+        dist.all_gather_object(requests, request)
+        if any(item != request for item in requests):
+            raise RuntimeError(f"Post-publication release request differed across ranks: {requests}")
+        nonce, manifest = request.get("publication_nonce"), request.get("manifest_sha256")
+        if (request.get("round_step") != self.round_index
+                or request.get("actor_step") != self.target_step
+                or request.get("policy_version") != f"v{self.target_step}"
+                or request.get("action") != action
+                or not isinstance(nonce, str) or not nonce
+                or not isinstance(manifest, str) or len(manifest) != 64):
+            raise RuntimeError(
+                f"Invalid post-publication release request for round {self.round_index} / v{self.target_step}: {request}"
+            )
+        if self.target_step <= self._last_released_step:
+            raise RuntimeError(
+                f"Duplicate or out-of-order release request for actor_step={self.target_step} "
+                f"(last_released={self._last_released_step})"
+            )
 
     # Trainer events.
     def on_step_begin(self, args, state, control, **kwargs):
@@ -213,8 +234,8 @@ class ResidentCallback(TrainerCallback):
         while not wanted.is_file():
             if stop_path.is_file():
                 stop = json.loads(stop_path.read_text(encoding="utf-8"))
-                self.check_stop(stop)
                 self._cancel_publication()
+                self.check_stop(stop)
                 dist.barrier()
                 return stop
             if too_early is not None and too_early.is_file():
@@ -262,7 +283,11 @@ class ResidentCallback(TrainerCallback):
             return "stop"
         request = json.loads(release_path.read_text(encoding="utf-8"))
         action = "retire" if self.plan["actor"]["retire_actor_bf16_compute_copy"] else "noop"
-        self.check_release(request, action)
+        try:
+            self.check_release(request, action)
+        except RuntimeError:
+            self._cancel_publication()
+            raise
         self._close_publication(request["publication_nonce"])
         if action == "retire":
             if self.single_packed_pool:

@@ -117,11 +117,10 @@ class RoundsTest(unittest.TestCase):
         return control
 
     def test_neither_actor_keeps_its_own_copy(self):
-        hooks = {"finish_round", "detail", "check_stop", "check_release", "check_ready", "before_gradients_retired",
-                 "packed_weights_retired", "before_exit"}
+        hooks = {"finish_round", "detail", "before_gradients_retired", "packed_weights_retired", "before_exit"}
         shared = {name for name, value in vars(rounds.ResidentCallback).items()
                   if callable(value) and not name.startswith("__")} - hooks - {"on_step_begin", "on_step_end"}
-        self.assertIn("_handle_post_publication_release", shared)
+        self.assertLessEqual({"_handle_post_publication_release", "check_stop", "check_release", "check_ready"}, shared)
         for cls in ACTORS:
             self.assertTrue(issubclass(cls, rounds.ResidentCallback))
             self.assertFalse(shared & set(vars(cls)), cls)
@@ -268,23 +267,72 @@ class RoundsTest(unittest.TestCase):
                     self.assertEqual(self.calls, ["cancel_projection_export", "cleanup_nonexpert_shm"])
                     self.assertIsNone(evidence.projection_checkpoint)
 
-    def test_single_turn_rejects_messages_for_another_round(self):
-        for changes in (dict(round_step=2), dict(actor_step=4), dict(policy_version="v1"), dict(action="noop"),
-                        dict(publication_nonce=""), dict(manifest_sha256="b")):
-            with self.subTest(**changes):
-                self.release(**changes)
-                evidence = self.actor(Evidence)
-                with self.assertRaisesRegex(RuntimeError, "Invalid post-publication release"):
+    def test_release_for_another_round_is_rejected(self):
+        for cls in ACTORS:
+            for changes in (dict(round_step=2), dict(actor_step=4), dict(policy_version="v1"), dict(action="noop"),
+                            dict(publication_nonce=""), dict(publication_nonce=None), dict(manifest_sha256="b"),
+                            dict(manifest_sha256=None)):
+                with self.subTest(cls=cls.__name__, **changes):
+                    self.calls.clear()
+                    self.release(**changes)
+                    evidence = self.actor(cls)
+                    with self.assertRaisesRegex(RuntimeError, "Invalid post-publication release"):
+                        evidence._handle_post_publication_release("model", evidence.trainer)
+                    self.assert_closed_without_ack(evidence)
+
+    def test_repeated_release_is_rejected(self):
+        for cls in ACTORS:
+            with self.subTest(cls=cls.__name__):
+                self.calls.clear()
+                self.release()
+                evidence = self.actor(cls)
+                evidence._last_released_step = 2
+                with self.assertRaisesRegex(RuntimeError, "out-of-order"):
                     evidence._handle_post_publication_release("model", evidence.trainer)
-        evidence = self.actor(Evidence)
-        self.release()
-        evidence._last_released_step = 2
-        with self.assertRaisesRegex(RuntimeError, "out-of-order"):
-            evidence._handle_post_publication_release("model", evidence.trainer)
-        with self.assertRaisesRegex(RuntimeError, "different Actor step"):
-            evidence.check_stop(dict(step=2))
-        with self.assertRaisesRegex(RuntimeError, "wrong Actor step"):
-            evidence.check_ready(dict(step=3))
+                self.assert_closed_without_ack(evidence)
+
+    def test_ranks_must_read_the_same_release(self):
+        def gather(out, value):
+            out[:] = [value, dict(value, run_id="another run")]
+
+        for cls in ACTORS:
+            with self.subTest(cls=cls.__name__), patch.object(rounds.dist, "get_world_size", return_value=2), \
+                    patch.object(rounds.dist, "all_gather_object", side_effect=gather):
+                self.calls.clear()
+                self.release()
+                evidence = self.actor(cls)
+                with self.assertRaisesRegex(RuntimeError, "differed across ranks"):
+                    evidence._handle_post_publication_release("model", evidence.trainer)
+                self.assert_closed_without_ack(evidence)
+
+    def test_stop_for_another_round_is_rejected(self):
+        for cls in ACTORS:
+            for message in (dict(step=2), dict(step=0), dict(reason="no step")):
+                with self.subTest(cls=cls.__name__, **message):
+                    self.calls.clear()
+                    self.write("actor-stop.json", **message)
+                    evidence = self.actor(cls)
+                    with self.assertRaisesRegex(RuntimeError, "different Actor step"):
+                        evidence._handle_post_publication_release("model", evidence.trainer)
+                    self.assert_closed_without_ack(evidence)
+
+    def test_batch_for_another_round_is_rejected_before_any_restore(self):
+        for cls in ACTORS:
+            for message in (dict(step=1), dict(step=3), dict(reason="no step")):
+                with self.subTest(cls=cls.__name__, **message):
+                    self.calls.clear()
+                    evidence = self.actor(cls)
+                    self.release()
+                    self.write("round-02/actor-ready.json", **message)
+                    with self.assertRaisesRegex(RuntimeError, "wrong Actor step"):
+                        self.end_step(evidence)
+                    self.assertEqual(self.calls[-1], "transition_packed_pool:retire")
+                    self.assertEqual((evidence.round_index, evidence.trainer.seen), (1, ["old"]))
+
+    def assert_closed_without_ack(self, evidence):
+        self.assertEqual(self.calls, ["cancel_projection_export", "cleanup_nonexpert_shm"])
+        self.assertIsNone(evidence.projection_checkpoint)
+        self.assertFalse(list(self.root.rglob("release-compute-ack-*")))
 
     def test_unused_or_repeated_responses_are_rejected(self):
         for cls in ACTORS:

@@ -249,35 +249,6 @@ class Evidence(ResidentCallback):
     def detail(self, phase, **fields):
         self.event(phase, **fields)
 
-    def check_stop(self, stop):
-        if stop.get("step") != self.round_index:
-            raise RuntimeError(f"Controller stop refers to a different Actor step: {stop} vs round {self.round_index}")
-
-    def check_ready(self, ready):
-        if ready["step"] != self.round_index + 1:
-            raise RuntimeError(f"Controller released the wrong Actor step: {ready} after round {self.round_index}")
-
-    def check_release(self, request, action):
-        requests = [None] * dist.get_world_size()
-        dist.all_gather_object(requests, request)
-        if any(item != request for item in requests):
-            raise RuntimeError(f"Post-publication release request differed across ranks: {requests}")
-        nonce, manifest = request.get("publication_nonce"), request.get("manifest_sha256")
-        if (request.get("round_step") != self.round_index
-                or request.get("actor_step") != self.target_step
-                or request.get("policy_version") != f"v{self.target_step}"
-                or request.get("action") != action
-                or not isinstance(nonce, str) or not nonce
-                or not isinstance(manifest, str) or len(manifest) != 64):
-            raise RuntimeError(
-                f"Invalid post-publication release request for round {self.round_index} / v{self.target_step}: {request}"
-            )
-        if self.target_step <= self._last_released_step:
-            raise RuntimeError(
-                f"Duplicate or out-of-order release request for actor_step={self.target_step} "
-                f"(last_released={self._last_released_step})"
-            )
-
     def packed_weights_retired(self, result):
         save(self.out / f"actor-packed-retired-rank{self.rank}.json", result)
         self.event("cpu_packed_retired", **{key: result[key] for key in ("layers", "logical_bytes", "mapped_bytes", "seconds")})
