@@ -24,6 +24,8 @@
 | `monitor_publication_failure` | `ktrl.trainer.controller.service` |
 | `verify_frequency_publication` | `ktrl.trainer.controller.publication` |
 
+`ktrl.weights.receiver.serving` 只剩入口 `install()`，其余按用途分到同一目录的 `state`、`preflight`、`publication`、`cpu_idle` 和 `faults`。测试用的 `_fault_matches` 改为 `ktrl.weights.receiver.faults.fault_matches`。
+
 没有移动的常用入口：`ktrl.trainer.online_native`、`ktrl.trainer.multiturn.actor_entry`、`ktrl.workers.engine.fsdp.actor_update`、`ktrl.configs.recipe`、`ktrl.trainer.precision_gate`。
 
 代码位置变了，源码摘要也会变，已有的 `precision-gate.json` 需要重新生成。

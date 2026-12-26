@@ -10,14 +10,14 @@ class RolloutEvidenceTest(unittest.TestCase):
     def test_publication_fault_targets_rank_zero_and_restores_environment(self):
         import os
         from ktrl.checks.publication_check import _publication_fault
-        from ktrl.weights.receiver.serving import _fault_matches
+        from ktrl.weights.receiver.faults import fault_matches
 
         keys = ("KTRL_PUB_FAULT_STAGE", "KTRL_PUB_FAULT_RANK")
         prior = [os.environ.get(k) for k in keys]
         with self.assertRaisesRegex(RuntimeError, "test teardown"):
             with _publication_fault():
-                self.assertTrue(_fault_matches("after_gpu_load", 0))
-                self.assertFalse(_fault_matches("after_gpu_load", 1))
+                self.assertTrue(fault_matches("after_gpu_load", 0))
+                self.assertFalse(fault_matches("after_gpu_load", 1))
                 raise RuntimeError("test teardown")
         self.assertEqual([os.environ.get(k) for k in keys], prior)
 

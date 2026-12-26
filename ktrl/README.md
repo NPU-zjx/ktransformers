@@ -144,7 +144,12 @@ KTRL 在 KT 原生推理和微调能力上实现同步在线 GRPO。`ktrl run` �
 
 | 文件 | 作用 |
 |---|---|
-| `serving.py` | 生成服务一侧：接收、写入、核对新权重 |
+| `serving.py` | 入口 `install()`：服务启动时替换 SGLang 和 KT 的加载、推理函数 |
+| `state.py` | 各钩子和每次发布共用的状态：当前策略版本、是否暂停请求 |
+| `preflight.py` | 发布前的只读检查：清单、版本、结构，所有 rank 一致才继续 |
+| `publication.py` | 一次发布：写入新权重，核对所有 rank，再切换到新策略 |
+| `cpu_idle.py` | 服务空闲时释放 CPU 专家，把内存让给 Actor |
+| `faults.py` | 仅测试用：按环境变量制造发布故障，默认关闭 |
 | `gpu_projection.py` | 把专家写入生成服务的 GPU 位置 |
 | `checkpoint.py` | 从检查点读专家权重，交给推理加载器 |
 | `expert_verify.py` | 核对生成服务里的 CPU 专家与检查点一致 |
