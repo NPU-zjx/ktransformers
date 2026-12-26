@@ -16,7 +16,7 @@ import torch.nn as nn
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from ktrl.workers.engine.fsdp.optim.master_adamw import MasterAdamW, assert_compute_copy
-from ktrl.trainer.online_native import release_actor_compute
+from ktrl.trainer.controller.publication import release_actor_compute
 from ktrl.workers.engine.fsdp.actor.bounded_model_save import save_bounded_model
 from ktrl.workers.engine.fsdp.config import plan_actor
 

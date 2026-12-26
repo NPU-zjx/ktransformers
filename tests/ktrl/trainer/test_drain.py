@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock,patch
 from urllib.error import HTTPError
-from ktrl.trainer.online_native import drain_rollout
+from ktrl.trainer.controller.service import drain_rollout
 
 
 class DrainTest(unittest.TestCase):
@@ -12,7 +12,7 @@ class DrainTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             client=Mock()
             client.call.side_effect=[HTTPError('local',400,'pending',{},None),'Cache flushed.']
-            with patch('ktrl.trainer.online_native.time.sleep'):
+            with patch('ktrl.trainer.controller.service.time.sleep'):
                 drain_rollout(client,Path(directory),'test')
             proof=json.loads((Path(directory)/'test-drained.json').read_text())
             self.assertEqual(proof['attempts'],2)

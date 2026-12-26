@@ -16,6 +16,14 @@
 
 例如 `from ktrl.trainer.grpo import policy_loss_sum` 改为 `from ktrl.trainer.algorithm.grpo import policy_loss_sum`。
 
+`ktrl.trainer.online_native` 里的函数也分了文件。主控制器自己用到的函数（如 `load_plan`、`service`、`guard_gpu`、`drain_rollout`、`resident_worker`）仍可从 `online_native` 导入，下面几个要改路径：
+
+| 函数 | 现在在 |
+|---|---|
+| `environment`、`env_subset`、`process_group`、`owned_descendant` | `ktrl.trainer.controller.processes` |
+| `monitor_publication_failure` | `ktrl.trainer.controller.service` |
+| `verify_frequency_publication` | `ktrl.trainer.controller.publication` |
+
 没有移动的常用入口：`ktrl.trainer.online_native`、`ktrl.trainer.multiturn.actor_entry`、`ktrl.workers.engine.fsdp.actor_update`、`ktrl.configs.recipe`、`ktrl.trainer.precision_gate`。
 
 代码位置变了，源码摘要也会变，已有的 `precision-gate.json` 需要重新生成。

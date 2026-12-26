@@ -21,7 +21,7 @@ from safetensors.torch import load_file, save_file
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Shard, distribute_tensor
 
-from ktrl.trainer.online_native import monitor_publication_failure
+from ktrl.trainer.controller.service import monitor_publication_failure
 from ktrl.weights import identity as pub_id
 from ktrl.weights import nonexpert_shm as ne_shm
 from ktrl.weights import projection_stream as ps

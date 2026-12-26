@@ -24,7 +24,7 @@ class RolloutEvidenceTest(unittest.TestCase):
     def test_publication_worker_resolves_its_own_phase_hooks(self):
         import os
         from importlib.machinery import PathFinder
-        from ktrl.trainer.online_native import environment
+        from ktrl.trainer.controller.processes import environment
 
         runtime = dict(cuda_visible_devices=None, library_paths=[], rollout_pythonpath=[])
         with tempfile.TemporaryDirectory() as folder:
@@ -86,7 +86,7 @@ class RolloutEvidenceTest(unittest.TestCase):
 
 class PublicationReceiptTest(unittest.TestCase):
     def setUp(self):
-        from ktrl.trainer.online_native import wait_publication_receipts
+        from ktrl.trainer.controller.publication import wait_publication_receipts
 
         self.wait = wait_publication_receipts
         tmp = tempfile.TemporaryDirectory()
@@ -110,7 +110,7 @@ class PublicationReceiptTest(unittest.TestCase):
 
         path = self.paths[1]
         pending = path.rename(self.root / "pending")
-        with patch("ktrl.trainer.online_native.time.sleep", side_effect=lambda _: pending.rename(path)) as sleep:
+        with patch("ktrl.trainer.controller.publication.time.sleep", side_effect=lambda _: pending.rename(path)) as sleep:
             self.assertEqual(self.read(), self.proofs)
             sleep.assert_called_once()
 
@@ -124,8 +124,8 @@ class PublicationReceiptTest(unittest.TestCase):
 
         pending = self.paths[1].rename(self.root / "pending")
         self.paths[2].unlink()
-        with patch("ktrl.trainer.online_native.time.monotonic", side_effect=[10, 10.5, 11.1]), \
-             patch("ktrl.trainer.online_native.time.sleep", side_effect=lambda _: pending.rename(self.paths[1])):
+        with patch("ktrl.trainer.controller.publication.time.monotonic", side_effect=[10, 10.5, 11.1]), \
+             patch("ktrl.trainer.controller.publication.time.sleep", side_effect=lambda _: pending.rename(self.paths[1])):
             with self.assertRaisesRegex(TimeoutError, "rank2"):
                 self.read()
 

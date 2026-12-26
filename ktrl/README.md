@@ -24,7 +24,7 @@ KTRL 在 KT 原生推理和微调能力上实现同步在线 GRPO。`ktrl run` �
 
 | 文件 | 作用 |
 |---|---|
-| `online_native.py` | 主控制器：逐轮生成、打分、更新、发布 |
+| `online_native.py` | 主控制器：逐轮生成、打分、更新、发布，每步一个方法 |
 | `online.py` | 启动主控制器，以及写 JSON 和记录阶段的小函数 |
 | `online_batch.py` | 选题，给回答打分，写出训练批次 |
 | `resume.py` | 断点续训前的核对 |
@@ -32,6 +32,14 @@ KTRL 在 KT 原生推理和微调能力上实现同步在线 GRPO。`ktrl run` �
 | `metrics.py` | 汇总每轮的奖励、loss 和训推差异 |
 | `phase_completion.py` | 等各卡的计时文件写完 |
 | `service_ports.py` | 给生成服务选端口 |
+
+### `trainer/controller/`：主控制器用到的工具
+
+| 文件 | 作用 |
+|---|---|
+| `processes.py` | 启动和停止子进程，检查 GPU 是否被别人占用，记录资源 |
+| `service.py` | 启动、监视、排空和停止生成服务 |
+| `publication.py` | 核对发布回执，通知 Actor 释放副本，清理旧权重，归档 |
 
 ### `trainer/algorithm/`：GRPO 算法
 

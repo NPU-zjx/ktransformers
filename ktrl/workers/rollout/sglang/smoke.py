@@ -102,7 +102,7 @@ def verify_replays(folder, tp_size, input_count, output_count):
 
 def run_one(config_path, output, max_new_tokens, prompt_file):
     from ktrl.configs.recipe import load_plan
-    from ktrl.trainer.online_native import service
+    from ktrl.trainer.controller.service import service
     from ktrl.trainer.phase_completion import wait_phase_traces
 
     config_path = Path(config_path).resolve()
