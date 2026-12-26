@@ -123,7 +123,7 @@ def compute_chunked_response_logprobs(
     input_ids: torch.Tensor,
     response_length: int,
     *,
-    chunk_size: int = 2048,
+    chunk_size: int = 512,
     temperature: float = 1.0,
 ) -> torch.Tensor:
     """Compute log p(target_t | prefix) for the last `response_length` tokens without full logits."""

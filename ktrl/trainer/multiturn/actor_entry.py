@@ -170,7 +170,7 @@ class MultiturnGRPOTrainer(BaseGRPOTrainer):
     """Multi-turn trainer: chunked LM head for long sequences, masked loss, lightweight timings."""
 
     def response_logp(self, model, ids, n):
-        chunk_size = int(self.evidence.plan["actor"].get("logprob_chunk_size") or 2048)
+        chunk_size = int(self.evidence.plan["actor"].get("logprob_chunk_size") or 512)
         return compute_chunked_response_logprobs(
             model, ids, n, chunk_size=chunk_size, temperature=sampling_temperature(self.evidence.plan)
         )
