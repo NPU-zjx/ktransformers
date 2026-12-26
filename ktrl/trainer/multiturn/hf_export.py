@@ -21,7 +21,7 @@ import torch
 import torch.distributed as dist
 
 from kt_kernel.sft.checkpoint import save_full_weight_checkpoint
-from ktrl.workers.engine.fsdp.bounded_model_save import save_bounded_model
+from ktrl.workers.engine.fsdp.actor.bounded_model_save import save_bounded_model
 
 _TOKENIZER_FILES = (
     "generation_config.json",

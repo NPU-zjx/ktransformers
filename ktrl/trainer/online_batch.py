@@ -10,10 +10,10 @@ from pathlib import Path
 import random
 import time
 
-from .grpo import outcome_advantages
-from .math_reward import compute_score
-from .qa_reward import compute_qa_score
-from .sql_reward import SqlReward, parse_ground_truth
+from ktrl.trainer.algorithm.grpo import outcome_advantages
+from ktrl.trainer.reward.math_reward import compute_score
+from ktrl.trainer.reward.qa_reward import compute_qa_score
+from ktrl.trainer.reward.sql_reward import SqlReward, parse_ground_truth
 
 SUPPORTED_DATA_SOURCES = frozenset({"math_dapo", "hotpotqa", "synsql"})
 

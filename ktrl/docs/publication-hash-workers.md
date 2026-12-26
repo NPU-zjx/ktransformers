@@ -27,7 +27,7 @@ KTRL_PUBLICATION_HASH_WORKERS=8 python -m ktrl run --config recipe.yaml ...
 在仓库根目录，使用真实模型目录：
 
 ```bash
-python -m ktrl.checks.benchmark_hash \
+python -m ktrl.checks.benchmark.benchmark_hash \
   --model-dir /path/to/Qwen3-30B-A3B \
   --max-workers 16 \
   --sample-mib 512 --block-mib 32 \

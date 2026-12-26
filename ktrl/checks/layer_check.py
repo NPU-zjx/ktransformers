@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from kt_kernel.sft.amx import AMXSFTMoEWrapper
 from kt_kernel.sft.arch import MOEArchConfig
 from kt_kernel.sft.layer import KTMoELayerWrapper
-from ktrl.trainer.master_adamw import MasterAdamW,assert_compute_copy
+from ktrl.workers.engine.fsdp.optim.master_adamw import MasterAdamW,assert_compute_copy
 
 
 def compare(name, actual, expected, metrics):

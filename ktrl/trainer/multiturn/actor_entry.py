@@ -20,7 +20,7 @@ import torch
 import torch.distributed as dist
 
 from ktrl.configs.recipe import load_plan
-from ktrl.trainer.grpo import sampling_temperature
+from ktrl.trainer.algorithm.grpo import sampling_temperature
 from ktrl.trainer.multiturn.chunked_logprob import compute_chunked_response_logprobs
 from ktrl.trainer.multiturn.observer import (
     emit_observer_config,
@@ -29,17 +29,17 @@ from ktrl.trainer.multiturn.observer import (
     start_actor_allocator_observer,
 )
 from ktrl.trainer.resume import verify_optimizer_state
-from ktrl.workers.engine.fsdp.actor_batch import FixedRows
-from ktrl.workers.engine.fsdp.actor_rounds import ResidentCallback
-from ktrl.workers.engine.fsdp.actor_setup import (
+from ktrl.workers.engine.fsdp.actor.actor_batch import FixedRows
+from ktrl.workers.engine.fsdp.actor.actor_rounds import ResidentCallback
+from ktrl.workers.engine.fsdp.actor.actor_setup import (
     build_trainer,
     first_round,
     init_distributed,
     load_model,
     training_arguments,
 )
-from ktrl.workers.engine.fsdp.actor_trainer import BaseGRPOTrainer, save
-from ktrl.workers.engine.fsdp.residency import local_tensor
+from ktrl.workers.engine.fsdp.actor.actor_trainer import BaseGRPOTrainer, save
+from ktrl.workers.engine.fsdp.memory.residency import local_tensor
 
 
 class FormalActorCallback(ResidentCallback):

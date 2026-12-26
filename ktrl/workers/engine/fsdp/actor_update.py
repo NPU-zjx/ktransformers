@@ -9,23 +9,35 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from ktrl.trainer.resume import verify_actor_resume
 from kt_kernel.sft import get_kt_rank_local_parameter_names
 from kt_kernel.sft.profiler import collect_kt_sft_profile
 
 from ktrl.configs.recipe import load_plan
-from ktrl.trainer.cpu_thread_scope import cpu_intraop_threads
-from ktrl.trainer.grpo import clip_options, policy_loss_sum, sampling_temperature
-from ktrl.trainer.rollout_correction import correction as correction_terms
-from ktrl.workers.engine.fsdp.diagnostics.gradient_audit import watch_loss_scale, gradient_snapshot, verify_clip, verify_clip_sampled
+from ktrl.trainer.algorithm.grpo import clip_options, policy_loss_sum, sampling_temperature
+from ktrl.trainer.algorithm.rollout_correction import correction as correction_terms
+from ktrl.trainer.resume import verify_actor_resume
+# FixedRows is not used here: replay scripts outside this repository import it from this module.
+from ktrl.workers.engine.fsdp.actor.actor_batch import FixedRows
+from ktrl.workers.engine.fsdp.actor.actor_rounds import ResidentCallback, packed_page_mode
+from ktrl.workers.engine.fsdp.actor.actor_setup import (
+    build_trainer,
+    first_round,
+    init_distributed,
+    load_model,
+    training_arguments,
+)
+from ktrl.workers.engine.fsdp.actor.actor_trainer import BaseGRPOTrainer, save
+from ktrl.workers.engine.fsdp.actor.logprob import TokenLogProbs
+from ktrl.workers.engine.fsdp.diagnostics.gradient_audit import (
+    gradient_snapshot,
+    verify_clip,
+    verify_clip_sampled,
+    watch_loss_scale,
+)
+from ktrl.workers.engine.fsdp.diagnostics.train_breakdown import TrainBreakdownProfiler
 from ktrl.workers.engine.fsdp.diagnostics.update_profile import UpdateStepProfiler
-from .actor_batch import FixedRows  # Not used here: replay scripts outside this repository import it from this module.
-from .actor_rounds import ResidentCallback, packed_page_mode
-from .actor_setup import build_trainer, first_round, init_distributed, load_model, training_arguments
-from .actor_trainer import BaseGRPOTrainer, save
-from .logprob import TokenLogProbs
-from .residency import local_tensor
-from .diagnostics.train_breakdown import TrainBreakdownProfiler
+from ktrl.workers.engine.fsdp.memory.residency import local_tensor
+from ktrl.workers.engine.fsdp.optim.cpu_thread_scope import cpu_intraop_threads
 
 
 def validate_loss_math(device):
@@ -570,7 +582,7 @@ def main(config_path, batch_dir, folder, restore_from=None, resume_training=Fals
     evidence.event("loaded", wrappers=len(model._kt_wrappers))
     trainer = build_trainer(GRPOTrainer, evidence, model, args, save_model_only)
     if restore_from and not resume_training:
-        from .restore import restore_only
+        from ktrl.workers.engine.fsdp.actor.restore import restore_only
         restore_only(trainer, evidence, restore_from)
         dist.destroy_process_group()
         return

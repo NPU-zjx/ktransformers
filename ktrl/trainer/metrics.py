@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from statistics import fmean
 
-from .rollout_correction import aggregate_drift
+from ktrl.trainer.algorithm.rollout_correction import aggregate_drift
 
 
 def read_json(path):

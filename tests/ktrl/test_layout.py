@@ -21,7 +21,7 @@ class LayoutTest(unittest.TestCase):
 
     def test_training_does_not_import_manual_checks(self):
         for path in KTRL.rglob("*.py"):
-            if path.parent.name == "checks":
+            if "checks" in path.relative_to(KTRL).parts:
                 continue
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                 names = ([alias.name for alias in node.names] if isinstance(node, ast.Import) else

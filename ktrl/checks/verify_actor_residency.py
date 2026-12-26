@@ -5,8 +5,8 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.distributed.fsdp import fully_shard,MixedPrecisionPolicy
-from ktrl.trainer.master_adamw import MasterAdamW
-from ktrl.workers.engine.fsdp.residency import GPUStateParking,release_cuda_gradients
+from ktrl.workers.engine.fsdp.optim.master_adamw import MasterAdamW
+from ktrl.workers.engine.fsdp.memory.residency import GPUStateParking,release_cuda_gradients
 
 def local(t):return t.to_local() if hasattr(t,'to_local') else t
 def snapshot(model,opt,cpu):

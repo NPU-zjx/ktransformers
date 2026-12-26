@@ -58,7 +58,7 @@ PCIe traffic and pinned allocations may increase runtime.
 Run from the repository root with a CUDA-enabled PyTorch installation.
 
 ```sh
-PYTHONPATH=. torchrun --standalone --nproc_per_node=2 tests/ktrl/test_gradient_parking.py
+PYTHONPATH=. torchrun --standalone --nproc_per_node=2 tests/ktrl/engine/memory/test_gradient_parking.py
 ```
 
 Per-rank Actor events pair `gradient_park` and `gradient_rejoin` by UID.

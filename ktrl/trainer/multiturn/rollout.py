@@ -19,7 +19,7 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from ktrl.trainer.grpo import outcome_advantages
+from ktrl.trainer.algorithm.grpo import outcome_advantages
 from ktrl.trainer.multiturn.continuous_token import (
     QwenContinuousTokenBuilder,
     ct_merge_assistant_token,

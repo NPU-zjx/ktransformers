@@ -331,7 +331,7 @@ def load_plan(config_path, *, steps=None, profiling=None):
         raise ValueError("algorithm.rollout_correction.bypass_mode must be true or false")
     if bypass and rollout_is is not None:
         raise ValueError("PPO-clip bypass_mode already uses the rollout ratio; disable rollout_is")
-    from ktrl.trainer.rollout_correction import rejection_rules
+    from ktrl.trainer.algorithm.rollout_correction import rejection_rules
     rejection = {}
     if rejection_rules(correction.get("rollout_rs"), correction.get("rollout_rs_threshold")):
         if bypass:

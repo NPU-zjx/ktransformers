@@ -89,7 +89,7 @@ def verify_actor_resume(*, optimizer, samples, step, scheduler_epoch, plan,
     else:
         return dict(audit_source="none", exact_parameter_and_moment_positions=0)
 
-    from ktrl.workers.engine.fsdp.residency import local_tensor
+    from ktrl.workers.engine.fsdp.memory.residency import local_tensor
 
     if not records or {record["name"] for record in records} != set(samples):
         raise ValueError("Resume audit found no parameter samples or a different sample set")

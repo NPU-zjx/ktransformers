@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from .configs.recipe import load_plan
+from ktrl.configs.recipe import load_plan
 
 
 def main(argv=None):
@@ -28,7 +28,7 @@ def main(argv=None):
     rollout.add_argument("--max-new-tokens", type=int, choices=range(2, 65), metavar="2..64", default=32)
     args = parser.parse_args(argv)
     if args.command == "rollout":
-        from .workers.rollout.sglang.smoke import run_one
+        from ktrl.workers.rollout.sglang.smoke import run_one
 
         try:
             result = run_one(args.config, args.output_dir, args.max_new_tokens, args.prompt_file)
@@ -46,7 +46,7 @@ def main(argv=None):
         if plan["profiling"]["preset"] != "light":
             run.error("Online execution requires the light profiling preset")
         steps = plan["max_updates"]
-        from .trainer.online import run as run_online
+        from ktrl.trainer.online import run as run_online
         run_online(args.config, args.output_dir, steps=steps, final_model_only=args.final_model_only,
                    resident_actor=args.resident_actor or steps > 2, resume_from=args.resume_from)
         return

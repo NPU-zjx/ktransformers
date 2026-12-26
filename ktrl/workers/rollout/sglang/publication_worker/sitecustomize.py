@@ -8,7 +8,7 @@ if os.environ.get("KTRL_PUBLICATION_OUTPUT"):
         if os.environ.get("KTRL_ONLINE_PHASES") == "1":
             from phase_hooks import install as install_phases
             install_phases()
-        from ktrl.weights.serving import install
+        from ktrl.weights.receiver.serving import install
         install()
     except Exception:
         import traceback
