@@ -210,6 +210,10 @@ class Controller:
                     "--max-prompt-tokens", str(self.inputs["max_prompt_tokens"])]
             if not plan["rollout"]["enable_thinking"]:
                 args.append("--disable-thinking")
+            if self.multiturn:
+                args += ["--task", plan["multiturn"]["task"]]
+                if plan["multiturn"]["start_index"] is not None:
+                    args += ["--start-index", str(plan["multiturn"]["start_index"])]
             run_worker(self.out, "prepare", args, runtime=self.runtime, omp_threads=self.omp_threads)
         self.prompts = read_json(self.out / "prompts.json")
         if self.multiturn:

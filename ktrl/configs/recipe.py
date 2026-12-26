@@ -263,13 +263,17 @@ def _plan_multiturn(raw, recipe_dir):
         raise ValueError("multiturn.enabled must be boolean")
     if not enabled:
         return {"enabled": False}
-    task = require(cfg.get("task"), "multiturn.task", ("ALFWorld", "ScienceWorld", "EnvScaler"))
-    split = cfg.get("split")
-    if not isinstance(split, str) or not split.strip():
+    # The environment of an episode comes from its data row. task and start_index state what the data file
+    # should contain and are compared with it before the service starts. split is a free note.
+    task, split, start_index = cfg.get("task"), cfg.get("split"), cfg.get("start_index")
+    if not isinstance(task, str) or not task.strip():
+        raise ValueError("multiturn.task must be a nonempty string")
+    if split is not None and (not isinstance(split, str) or not split.strip()):
         raise ValueError("multiturn.split must be a nonempty string")
-    start_index = integer(cfg.get("start_index", 0), "multiturn.start_index", 0)
+    if start_index is not None:
+        integer(start_index, "multiturn.start_index", 0)
     sem_cap = integer(cfg.get("client_semaphore_cap", 32), "multiturn.client_semaphore_cap", 1, 1024)
-    obs_level = require(cfg.get("observer_level", "formal"), "multiturn.observer_level", ("formal", "audit"))
+    obs_level = require(cfg.get("observer_level", "formal"), "multiturn.observer_level", ("formal",))
     def _opt_path(key, must_be_dir=False, must_be_file=False):
         val = cfg.get(key)
         if val is None:
@@ -281,8 +285,8 @@ def _plan_multiturn(raw, recipe_dir):
             raise ValueError(f"multiturn.{key}: missing file {p}")
         return str(p)
     disable_kt_phase = cfg.get("disable_kt_phase_profile", True)
-    if type(disable_kt_phase) is not bool:
-        raise ValueError("multiturn.disable_kt_phase_profile must be boolean")
+    if disable_kt_phase is not True:
+        raise ValueError("multiturn.disable_kt_phase_profile must be true: multi-turn rollout records no KT phase profile")
     verify_param_change = cfg.get("verify_param_change", False)
     if type(verify_param_change) is not bool:
         raise ValueError("multiturn.verify_param_change must be boolean")

@@ -203,7 +203,20 @@ def score(out, model):
           )))
 
 
-def prepare_multiturn(out, model, data_file, count, max_prompt_tokens, *, enable_thinking=True):
+def check_multiturn_rows(rows, name, task, start_index):
+    """The data decides which environment runs, so refuse a recipe that describes other data."""
+    if start_index is not None:
+        first = int(rows[0]["extra_info"].get("index", 0))
+        if first != start_index:
+            raise ValueError(f"multiturn.start_index is {start_index}, but {name} starts at index {first}. "
+                             "It only describes the file and does not skip rows")
+    for index, row in enumerate(rows):
+        actual = row["extra_info"].get("benchmark_task")
+        if actual != task:
+            raise ValueError(f"multiturn.task is {task!r}, but row {index} of {name} belongs to {actual!r}")
+
+
+def prepare_multiturn(out, model, data_file, count, max_prompt_tokens, *, task, start_index=None, enable_thinking=True):
     """Freeze sequential SevenTask multi-turn prompts without shuffling."""
     from transformers import AutoTokenizer
     from ktrl.trainer.multiturn.continuous_token import QwenContinuousTokenBuilder
@@ -219,6 +232,7 @@ def prepare_multiturn(out, model, data_file, count, max_prompt_tokens, *, enable
         raw_rows = [json.loads(line) for line in data_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     if len(raw_rows) < count:
         raise ValueError(f"Need {count} sequential multiturn rows, found {len(raw_rows)}")
+    check_multiturn_rows(raw_rows[:count], data_path.name, task, start_index)
     selected = []
     for index in range(count):
         row = raw_rows[index]
@@ -248,6 +262,8 @@ def prepare_multiturn(out, model, data_file, count, max_prompt_tokens, *, enable
             eligible_selected=len(selected),
             dataset_row_order=[row["dataset_row"] for row in selected],
             mode="multiturn_sequential",
+            task=task,
+            splits=sorted({row["extra_info"]["split"] for row in selected}),
             responses="must be generated live",
         ),
     )
@@ -263,12 +279,15 @@ if __name__ == '__main__':
     p.add_argument('--seed', type=int)
     p.add_argument('--max-prompt-tokens', type=int)
     p.add_argument('--disable-thinking', action='store_true')
+    p.add_argument('--task')
+    p.add_argument('--start-index', type=int)
     args = p.parse_args()
     if args.stage == 'prepare':
         prepare(args.out,args.model,args.parquet,args.prompt_count,args.seed,args.max_prompt_tokens,
                 enable_thinking=not args.disable_thinking)
     elif args.stage == 'prepare_multiturn':
         prepare_multiturn(args.out,args.model,args.parquet,args.prompt_count,args.max_prompt_tokens,
+                          task=args.task, start_index=args.start_index,
                           enable_thinking=not args.disable_thinking)
     else:
         score(args.out,args.model)

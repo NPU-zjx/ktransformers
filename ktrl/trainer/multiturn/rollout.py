@@ -1,7 +1,8 @@
 """KTRL multi-turn rollout binding directly importing SharedEpisode (verl_shared_loop mirror).
 
 Directly imports SharedEpisode, TASKS, and verify from tools/benchmark_review/shared_tasks.py
-without copying or modifying it. Mirrors tools/benchmark_review/verl_shared_loop.py rule-for-rule.
+without copying or modifying it. Mirrors tools/benchmark_review/verl_shared_loop.py, except that
+this loop also accepts answers without a thought when enable_thinking is false.
 """
 
 from __future__ import annotations
@@ -79,6 +80,13 @@ def parse_policy_version_int(policy_version: str) -> int:
     raise ValueError(f"Unsupported policy_version spelling: {policy_version!r}")
 
 
+def _single_token_id(tokenizer: Any, text: str) -> int:
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    if len(ids) != 1:
+        raise ValueError(f"Expected {text} to be one token, got {ids!r}")
+    return int(ids[0])
+
+
 class KtrlSharedAgent:
     """Engine-side mirror of veRL's SharedAgent using KTRL's SGLang-KT /generate endpoint."""
 
@@ -113,11 +121,18 @@ class KtrlSharedAgent:
             tokenizer,
             chat_template_kwargs={"enable_thinking": bool(enable_thinking)},
         )
-        close_ids = tokenizer.encode("</think>", add_special_tokens=False)
-        if len(close_ids) != 1:
-            raise ValueError(f"Expected Qwen3 single closing thought token, got {close_ids!r}")
-        self.close_think_id = int(close_ids[0])
+        self.enable_thinking = bool(enable_thinking)
+        self.open_think_id = _single_token_id(tokenizer, "<think>")
+        self.close_think_id = _single_token_id(tokenizer, "</think>")
         self.shared_tasks = _import_shared_tasks(self.shared_tasks_dir)
+
+    def _answer_tokens(self, generated: list[int]) -> list[int] | None:
+        """Tokens after the thought, or None if the thought was never closed."""
+        if self.close_think_id in generated:
+            return generated[generated.index(self.close_think_id) + 1 :]
+        if self.enable_thinking or self.open_think_id in generated:
+            return None
+        return generated  # With thinking off, the chat template puts an empty, closed thought in the prompt.
 
     async def _generate_turn(
         self,
@@ -233,15 +248,15 @@ class KtrlSharedAgent:
                     versions["max_global_steps"] = max(versions.get("max_global_steps", policy_step), policy_step)
 
                     generated = list(gen_ids)
-                    unclosed = self.close_think_id not in generated
+                    answer = self._answer_tokens(generated)
+                    unclosed = answer is None
                     t_step0 = time.monotonic()
                     if unclosed:
                         _, _, done = await asyncio.to_thread(ep.invalid_thought)
                     else:
-                        suffix = generated[generated.index(self.close_think_id) + 1 :]
                         suffix = [
                             tok
-                            for tok in suffix
+                            for tok in answer
                             if tok not in (self.tokenizer.eos_token_id, self.tokenizer.pad_token_id)
                         ]
                         action = self.tokenizer.decode(suffix, skip_special_tokens=False).strip()

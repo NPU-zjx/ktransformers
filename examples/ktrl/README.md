@@ -37,6 +37,24 @@ actor_rollout_ref:
 - `warmup_steps` 按 rollout 轮数计。设为 N 时，第 k 轮（从 0 计）的学习率系数为 (k+1)/(N+1)，第 N 轮起为 1。veRL 的首轮系数为 0，KTRL 要求每次发布的策略有变化，因此首轮取非零值。
 - `top_p` 小于 1 或启用 `top_k` 时，Actor 仍按完整词表归一化计算 logp，与截断后的采样分布不同。
 
+## 多轮环境训练的 `multiturn` 字段
+
+每条数据用哪个环境，由数据行的 `extra_info.benchmark_task` 决定。配方里的 `task` 不会切换环境，只用来核对。
+
+| 字段 | 作用 |
+|---|---|
+| `enabled` | 打开多轮训练 |
+| `task` | 数据所属的环境名。启动服务前逐行核对，不一致就报错 |
+| `start_index` | 可选。数据文件第一行在原任务池中的序号，与数据的 `extra_info.index` 核对。不会跳过数据 |
+| `split` | 可选的说明文字，不影响运行。数据实际的 split 记录在 `prompt-provenance.json` |
+| `shared_tasks_dir`、`bundle`、`bridge_python` | 环境代码、环境数据和启动环境用的解释器 |
+| `client_semaphore_cap` | 同时进行的生成请求上限，不能小于 `max_running_requests` |
+| `observer_level` | 目前只支持 `formal` |
+| `disable_kt_phase_profile` | 目前只能是 `true`，多轮不记录 KT 分阶段耗时 |
+| `formal_observer_dir`、`trace_dir`、`verify_param_change` | 可选的显存记录、逐回合记录和参数变化检查 |
+
+`rollout.enable_thinking: false` 时，模型直接输出的内容就是动作。为 `true` 时，动作取 `</think>` 之后的内容，没有写完思考的回合不执行动作。
+
 ## 长时间驻留的多卡 Rollout
 
 多次发布权重会反复捕获 CUDA Graph。部分 SGLang 版本的 custom all-reduce 会持续注册图内地址，最终可能报 `Rank data buffer is overflowed`。长训时建议在已有的 `rollout` 下加入这一项。
