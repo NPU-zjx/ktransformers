@@ -12,8 +12,11 @@ from unittest.mock import patch
 
 from ktrl.configs.recipe import _plan_multiturn
 from ktrl.trainer import online_batch
-from ktrl.trainer.multiturn.rollout import KtrlSharedAgent
+from ktrl.trainer.multiturn.environment import environment_factory
+from ktrl.trainer.multiturn.rollout import MultiturnAgent, run_multiturn_rollout_and_score
+from ktrl.trainer.multiturn.seventask import SevenTaskEnvironment
 
+EXAMPLES = Path(__file__).resolve().parents[3] / "examples" / "ktrl"
 SPECIAL = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|endoftext|>"]
 
 
@@ -39,71 +42,217 @@ class Tokenizer:
         return self.encode(text) if tokenize else text
 
 
-class Episode:
+class Environment:
     """Two turns. The reward counts the actions that arrived."""
 
-    def __init__(self, *_):
-        self.messages = [dict(role="system", content="Play."), dict(role="user", content="A room.")]
-        self.tools, self.state, self.turn, self.actions = None, {}, 0, []
+    tools, max_action_tokens = None, 500
+
+    def __init__(self, row, replies=1, fail_at=None):
+        self.messages, self.actions, self.turn = list(row["prompt"]), [], 0
+        self.replies, self.fail_at, self.closed = replies, fail_at, False
 
     def step(self, action):
-        self.actions.append(action)
-        return self.reply(action, "Done.")
-
-    def invalid_thought(self):
-        return self.reply("", "No action was executed.")
-
-    def reply(self, action, observation):
         self.turn += 1
-        self.messages += [dict(role="assistant", content=action), dict(role="user", content=observation)]
-        self.state = dict(done=self.turn == 2)
-        return self.messages[-2:], None, self.state["done"]
+        if self.turn == self.fail_at:
+            raise OSError("simulator died")
+        if action is not None:
+            self.actions.append(action)
+        self.messages += [dict(role="assistant", content=action or "")]
+        self.messages += [dict(role="user", content=f"Reply {i}.") for i in range(self.replies)]
+        return self.turn == 2
 
-    def final_reward(self):
+    def reward(self):
         return float(len(self.actions))
 
     def close(self):
-        pass
+        self.closed = True
 
 
-class AnswerTest(unittest.TestCase):
-    def play(self, text, *, thinking):
-        tokenizer, prompts, episodes = Tokenizer(), [], []
+PROMPT = [dict(role="system", content="Play."), dict(role="user", content="A room.")]
+THOUGHT = "<think>\nHm.\n</think>\n\n"
 
-        def call(path, payload, timeout):
-            prompts.append(tokenizer.decode(payload["input_ids"]))
-            ids = tokenizer.encode(text)
-            return dict(output_ids=ids, meta_info=dict(output_token_logprobs=[[-0.5, i, None] for i in ids]))
 
-        def start(*args):
-            episodes.append(Episode(*args))
-            return episodes[-1]
-        shared_tasks = types.SimpleNamespace(TASKS={"New": dict(max_action_tokens=500)}, SharedEpisode=start, verify=lambda bundle: "x")
-        with patch.dict(sys.modules, shared_tasks=shared_tasks), TemporaryDirectory() as bundle:
-            agent = KtrlSharedAgent(tokenizer=tokenizer, client=types.SimpleNamespace(call=call), semaphore=asyncio.Semaphore(1),
-                                    prompt_length=500, response_length=2000, sampling_params={}, enable_thinking=thinking,
-                                    bundle=bundle, bridge_python="python")
-            result = asyncio.run(agent.run_episode(
-                uid="u", group="g", raw_prompt=Episode().messages, policy_version="v0", base_seed=1,
-                extra_info=dict(benchmark_task="New", game="g", split="train", asset_sha256="x")))
-        self.assertEqual(sum(result["response_mask"]), 2 * len(tokenizer.encode(text)))
-        self.assertEqual(result["action_turns"], 2)
-        for prompt in prompts:
+class Service:
+    """Answers every request with answer(prompt text)."""
+
+    def __init__(self, tokenizer, answer):
+        self.tokenizer, self.answer, self.prompts = tokenizer, answer, []
+
+    def call(self, path, payload, timeout):
+        self.prompts.append(self.tokenizer.decode(payload["input_ids"]))
+        ids = self.tokenizer.encode(self.answer(self.prompts[-1]))
+        return dict(output_ids=ids, meta_info=dict(output_token_logprobs=[[-0.5, i, None] for i in ids]))
+
+
+class EpisodeTest(unittest.TestCase):
+    def play(self, text, *, thinking=True, extra_info=None, environment=Environment, **options):
+        tokenizer, played = Tokenizer(), []
+        service = Service(tokenizer, lambda prompt: text)
+
+        def start(row):
+            played.append(environment(row, **options))
+            return played[-1]
+        agent = MultiturnAgent(tokenizer=tokenizer, client=service, make_environment=start, semaphore=asyncio.Semaphore(1),
+                               prompt_length=500, response_length=2000, sampling_params={}, enable_thinking=thinking)
+        result = asyncio.run(agent.run_episode(uid="u", group="g", raw_prompt=PROMPT, policy_version="v0", base_seed=1,
+                                               extra_info=extra_info or {}))
+        self.assertEqual(result["action_turns"] * len(tokenizer.encode(text)), sum(result["response_mask"]))
+        for prompt in service.prompts:
             self.assertEqual(prompt.endswith("<think>\n\n</think>\n\n"), not thinking)
-        return episodes[0].actions, result["unclosed_think"], result["reward"]
+        return played[0], result, service.prompts
+
+    def outcome(self, text, thinking):
+        environment, result, _ = self.play(text, thinking=thinking)
+        self.assertTrue(environment.closed)
+        self.assertEqual((result["action_turns"], result["stop_reason"]), (2, "env_done"))
+        return environment.actions, result["unclosed_think"], result["reward"]
 
     def test_thinking_on(self):
-        self.assertEqual(self.play("<think>\nHm.\n</think>\n\nlook<|im_end|>", thinking=True), (["look"] * 2, 0, 2.0))
+        self.assertEqual(self.outcome(THOUGHT + "look<|im_end|>", True), (["look"] * 2, 0, 2.0))
         for unfinished in ("<think>\nHm.", "look<|im_end|>"):
-            self.assertEqual(self.play(unfinished, thinking=True), ([], 2, 0.0))
+            self.assertEqual(self.outcome(unfinished, True), ([], 2, 0.0))
 
     def test_thinking_off(self):
         """The prompt already closed the thought, so the whole answer is the action."""
-        self.assertEqual(self.play("look<|im_end|>", thinking=False), (["look"] * 2, 0, 2.0))
+        self.assertEqual(self.outcome("look<|im_end|>", False), (["look"] * 2, 0, 2.0))
 
     def test_model_thinks_although_thinking_is_off(self):
-        self.assertEqual(self.play("<think>Hm.</think>look<|im_end|>", thinking=False), (["look"] * 2, 0, 2.0))
-        self.assertEqual(self.play("<think>Hm.", thinking=False), ([], 2, 0.0))
+        self.assertEqual(self.outcome("<think>Hm.</think>look<|im_end|>", False), (["look"] * 2, 0, 2.0))
+        self.assertEqual(self.outcome("<think>Hm.", False), ([], 2, 0.0))
+
+    def test_every_reply_of_a_step_reaches_the_model(self):
+        for replies in (1, 2):
+            _, _, prompts = self.play(THOUGHT + "look<|im_end|>", replies=replies)
+            expected = "".join(f"<|im_start|>user\nReply {i}.<|im_end|>\n" for i in range(replies))
+            self.assertTrue(prompts[1].endswith("look<|im_end|>\n" + expected + "<|im_start|>assistant\n"), prompts[1])
+
+    def test_step_without_a_reply_is_an_error(self):
+        _, result, _ = self.play(THOUGHT + "look<|im_end|>", replies=0)
+        self.assertEqual(result["stop_reason"], "exception")
+        self.assertIn("at least one reply", result["exception"])
+
+    def test_failure_during_an_episode(self):
+        """The episode is kept with the reward it has by then, whichever step fails."""
+        for step in (1, 2):
+            environment, result, _ = self.play(THOUGHT + "look<|im_end|>", fail_at=step)
+            self.assertEqual((result["stop_reason"], result["exception"]), ("exception", "OSError: simulator died"))
+            self.assertEqual((result["action_turns"], result["reward"]), (step, step - 1.0))
+            self.assertTrue(environment.closed)
+
+    def test_reward_must_be_finite(self):
+        with patch.object(Environment, "reward", lambda self: float("nan")), self.assertRaisesRegex(ValueError, "reward nan"):
+            self.play(THOUGHT + "look<|im_end|>")
+
+    def test_seventask_episode(self):
+        class SharedEpisode(Environment):
+            def __init__(self, task, game, split, bundle, bridge_python, env):
+                super().__init__(dict(prompt=PROMPT))
+                self.state, started[:] = {}, [task, game, split, bridge_python]
+
+            def step(self, action):
+                if not isinstance(action, str):
+                    raise TypeError("Expected a decoded model action string")
+                done = super().step(action)
+                self.state = dict(done=done)
+                return self.messages[-2:], None, done
+
+            def invalid_thought(self):
+                return self.messages[-2:], None, super().step(None)
+
+            final_reward = Environment.reward
+        started = []
+        shared_tasks = types.SimpleNamespace(TASKS={"ALFWorld": dict(max_action_tokens=9)}, SharedEpisode=SharedEpisode, verify=lambda bundle: "x")
+        row = dict(benchmark_task="ALFWorld", game="g", split="train", asset_sha256="x")
+        with patch.dict(sys.modules, shared_tasks=shared_tasks), TemporaryDirectory() as bundle:
+            options = dict(environment=SevenTaskEnvironment, bundle=bundle, bridge_python="python")
+            environment, result, _ = self.play("<think></think>go", extra_info=row, **options)
+            self.assertEqual(started, ["ALFWorld", "g", "train", "python"])
+            self.assertEqual((environment.episode.actions, result["reward"], result["stop_reason"]), (["go"] * 2, 2.0, "env_done"))
+            self.assertEqual((result["game"], result["benchmark_task"], result["at_token_cap_turns"]), ("g", "ALFWorld", 0))
+            environment, result, _ = self.play("<think>123", extra_info=row, **options)
+            self.assertEqual((environment.episode.actions, result["stop_reason"]), ([], "turn_limit"))
+            with self.assertRaisesRegex(ValueError, "asset digest"):
+                self.play("<think></think>go", extra_info=dict(row, asset_sha256="y"), **options)
+            with self.assertRaisesRegex(ValueError, "prompts disagree"):
+                SevenTaskEnvironment(dict(prompt=PROMPT[:1], extra_info=row), bundle=bundle, bridge_python="python")
+
+
+BROKEN = """
+
+class Broken(GuessNumber):
+    def step(self, action):
+        if self.turns_left < 8 and self.target in (50, 75):
+            raise OSError("simulator died")
+        return super().step(action)
+"""
+
+
+class CustomEnvironmentTest(unittest.TestCase):
+    """The example of examples/ktrl/README.md, from the recipe to the training batch."""
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.out = Path(temp.name)
+
+    def plan(self, **environment):
+        return _plan_multiturn(dict(enabled=True, environment={**dict(path="guess_number.py", name="GuessNumber"), **environment}), EXAMPLES)
+
+    def round(self, multiturn, answer):
+        tokenizer = Tokenizer()
+        plan = dict(multiturn=multiturn, rollout=dict(server_args={}), rollout_correction={},
+                    algorithm_params=dict(norm_adv_by_std_in_grpo=True),
+                    inputs=dict(responses_per_prompt=2, responses_per_update=4, max_prompt_tokens=500, max_response_tokens=2000, seed=1))
+        questions = [dict(group=f"g{n}", dataset_row=i, extra_info=dict(target=n),
+                          raw_prompt=[dict(role="user", content=f"Guess {n}.")]) for i, n in enumerate((50, 75))]
+        audit = run_multiturn_rollout_and_score(client=Service(tokenizer, answer), out=self.out, questions=questions,
+                                                plan=plan, policy_version="v0", tokenizer=tokenizer)
+        return audit, json.loads((self.out / "batch" / "rewards.json").read_text())
+
+    @staticmethod
+    def bisect(prompt):
+        return THOUGHT + ("75" if prompt.endswith("Higher.<|im_end|>\n<|im_start|>assistant\n") else "50") + "<|im_end|>"
+
+    def test_round(self):
+        audit, rewards = self.round(self.plan(), self.bisect)
+        self.assertEqual([(r["reward"], r["action_turns"]) for r in rewards], [(1.0, 1), (1.0, 2)] * 2)
+        self.assertEqual((audit["score_histogram"], audit["stop_reason_histogram"]), ({"1.0": 4}, {"env_done": 4}))
+
+    def test_kwargs(self):
+        _, rewards = self.round(self.plan(kwargs=dict(turns=1)), self.bisect)
+        self.assertEqual([r["reward"] for r in rewards], [1.0, 0.0] * 2)
+
+    def test_round_in_which_every_episode_fails(self):
+        source = (EXAMPLES / "guess_number.py").read_text() + BROKEN
+        (self.out / "env.py").write_text(source)
+        broken = self.plan(path=str(self.out / "env.py"), name="Broken")
+        with self.assertRaisesRegex(RuntimeError, "Every episode failed.*simulator died"):
+            self.round(broken, lambda prompt: THOUGHT + "1<|im_end|>")
+        self.assertTrue(list((self.out / "rollout").glob("*-summary.json")))
+        self.assertFalse((self.out / "batch").exists())
+        (self.out / "env.py").write_text(source.replace("(50, 75)", "(50,)"))
+        audit, _ = self.round(self.plan(path=str(self.out / "env.py"), name="Broken"), lambda prompt: THOUGHT + "1<|im_end|>")
+        self.assertEqual(audit["stop_reason_histogram"], {"exception": 2, "env_done": 2})
+
+    def test_file_changed_during_the_run(self):
+        file = self.out / "env.py"
+        file.write_bytes((EXAMPLES / "guess_number.py").read_bytes())
+        plan = self.plan(path=str(file))
+        environment_factory(plan)
+        file.write_text(file.read_text() + "# edited\n")
+        with self.assertRaisesRegex(RuntimeError, "changed after the recipe was read"):
+            environment_factory(plan)
+
+    def test_recipe_errors(self):
+        for changes, message in ((dict(path="missing.py"), "environment.path: missing file"), (dict(name="not a name"), "environment.name"),
+                                 (dict(kwargs=[1]), "environment.kwargs"), (dict(typo=1), "unknown field")):
+            with self.subTest(changes), self.assertRaisesRegex(ValueError, message):
+                self.plan(**changes)
+        with self.assertRaisesRegex(ValueError, "does not define Missing"):
+            environment_factory(self.plan(name="Missing"))
+        for field in ("task", "split", "shared_tasks_dir", "bundle", "bridge_python", "start_index"):
+            with self.subTest(field), self.assertRaisesRegex(ValueError, f"which use {field}"):
+                _plan_multiturn({"enabled": True, "environment": dict(path="guess_number.py", name="GuessNumber"), field: 0}, EXAMPLES)
 
 
 class RecipeTest(unittest.TestCase):
@@ -150,6 +299,23 @@ class DataTest(unittest.TestCase):
 
     def test_unused_rows_may_belong_to_another_environment(self):
         self.prepare(self.rows(("ALFWorld", "ALFWorld", "ScienceWorld")), task="ALFWorld")
+
+    def test_rows_of_a_custom_environment(self):
+        """Only the prompt is required, and extra_info.index has no special meaning."""
+        rows = [dict(prompt=[dict(role="user", content="Hi")], extra_info=dict(index="a", target=1)), dict(prompt=[dict(role="user", content="Ho")])]
+        prompts, provenance = self.prepare(rows, task=None)
+        self.assertEqual([(p["dataset_row"], p["group"], p["extra_info"]) for p in prompts],
+                         [(0, "dataset-row-0", dict(index="a", target=1)), (1, "dataset-row-1", {})])
+        self.assertEqual((provenance["task"], provenance["splits"]), (None, None))
+
+    def test_parquet_of_a_custom_environment(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        with TemporaryDirectory() as folder, patch("transformers.AutoTokenizer.from_pretrained", return_value=Tokenizer()):
+            folder = Path(folder)
+            pq.write_table(pa.Table.from_pylist([dict(prompt=[dict(role="user", content="Hi")])] * 2), folder / "rows.parquet")
+            online_batch.prepare_multiturn(folder, "model", folder / "rows.parquet", 2, 500, task=None)
+            self.assertEqual(len(json.loads((folder / "prompts.json").read_text())), 2)
 
 
 if __name__ == "__main__":

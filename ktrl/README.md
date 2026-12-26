@@ -27,6 +27,7 @@ KTRL 在 KT 原生推理和微调能力上实现同步在线 GRPO。`ktrl run` �
 | `online_native.py` | 主控制器：逐轮生成、打分、更新、发布，每步一个方法 |
 | `online.py` | 启动主控制器，以及写 JSON 和记录阶段的小函数 |
 | `online_batch.py` | 选题，给回答打分，写出训练批次 |
+| `extension.py` | 加载配方里指定的外部 Python 文件 |
 | `resume.py` | 断点续训前的核对 |
 | `precision_gate.py` | 可选门槛：核对源码、配方和验收证据没有变 |
 | `metrics.py` | 汇总每轮的奖励、loss 和训推差异 |
@@ -63,6 +64,8 @@ KTRL 在 KT 原生推理和微调能力上实现同步在线 GRPO。`ktrl run` �
 |---|---|
 | `actor_entry.py` | 多轮 Actor 的启动入口，另加计时和 HF 导出 |
 | `rollout.py` | 和环境交互、生成多轮回答并打分 |
+| `environment.py` | 环境要提供的成员，以及按配方选择环境 |
+| `seventask.py` | 接入 SevenTask 的 ALFWorld、ScienceWorld、EnvScaler |
 | `continuous_token.py` | 把多轮对话拼成连续的 token 和 mask，移植自 veRL |
 | `chunked_logprob.py` | 分块计算长序列的 token 概率 |
 | `observer.py` | 显存采样和运行配置记录 |

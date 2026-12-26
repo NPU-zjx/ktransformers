@@ -211,6 +211,9 @@ class Controller:
             if not plan["rollout"]["enable_thinking"]:
                 args.append("--disable-thinking")
             if self.multiturn:
+                from ktrl.trainer.multiturn.environment import environment_factory
+                environment_factory(plan["multiturn"])  # A broken environment file should fail before the service starts.
+            if self.multiturn and plan["multiturn"]["environment"] is None:
                 args += ["--task", plan["multiturn"]["task"]]
                 if plan["multiturn"]["start_index"] is not None:
                     args += ["--start-index", str(plan["multiturn"]["start_index"])]

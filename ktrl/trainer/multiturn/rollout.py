@@ -1,23 +1,20 @@
-"""KTRL multi-turn rollout binding directly importing SharedEpisode (verl_shared_loop mirror).
+"""Multi-turn generation: play episodes against an environment, score them and write the training batch.
 
-Directly imports SharedEpisode, TASKS, and verify from tools/benchmark_review/shared_tasks.py
-without copying or modifying it. Mirrors tools/benchmark_review/verl_shared_loop.py, except that
-this loop also accepts answers without a thought when enable_thinking is false.
+The loop follows SevenTask's tools/benchmark_review/verl_shared_loop.py, so that both frameworks train on the
+same tokens. It also accepts answers without a thought when enable_thinking is false.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections import Counter, defaultdict
-from functools import lru_cache
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
-import sys
 import time
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from ktrl.trainer.algorithm.grpo import outcome_advantages
@@ -26,27 +23,7 @@ from ktrl.trainer.multiturn.continuous_token import (
     ct_merge_assistant_token,
     ct_merge_context_msg,
 )
-
-
-def _import_shared_tasks(shared_tasks_dir: str | Path | None = None):
-    if shared_tasks_dir:
-        path_str = str(Path(shared_tasks_dir).resolve())
-        if path_str not in sys.path:
-            sys.path.insert(0, path_str)
-    import shared_tasks  # noqa: PLC0415
-
-    return shared_tasks
-
-
-@lru_cache(maxsize=8)
-def _check_bundle_lock(bundle_str: str, expected_sha256: str, shared_tasks_dir: str | None) -> str:
-    st = _import_shared_tasks(shared_tasks_dir)
-    actual = st.verify(Path(bundle_str))
-    if actual != expected_sha256:
-        raise ValueError(
-            f"Worker asset digest differs from the benchmark contract: got {actual}, expected {expected_sha256}"
-        )
-    return actual
+from ktrl.trainer.multiturn.environment import Environment, environment_factory
 
 
 def _write_json(path: Path, data: Any) -> None:
@@ -87,36 +64,32 @@ def _single_token_id(tokenizer: Any, text: str) -> int:
     return int(ids[0])
 
 
-class KtrlSharedAgent:
-    """Engine-side mirror of veRL's SharedAgent using KTRL's SGLang-KT /generate endpoint."""
+class MultiturnAgent:
+    """Plays episodes through the /generate endpoint of the SGLang-KT service."""
 
     def __init__(
         self,
         *,
         tokenizer: Any,
         client: Any,
+        make_environment: Callable[[dict[str, Any]], Environment],
         semaphore: asyncio.Semaphore,
         prompt_length: int,
         response_length: int,
         sampling_params: dict[str, Any],
         enable_thinking: bool = True,
         calculate_log_probs: bool = True,
-        bundle: str | Path | None = None,
-        bridge_python: str | None = None,
         trace_dir: str | Path | None = None,
-        shared_tasks_dir: str | Path | None = None,
     ):
         self.tokenizer = tokenizer
         self.client = client
+        self.make_environment = make_environment
         self.semaphore = semaphore
         self.prompt_length = int(prompt_length)
         self.response_length = int(response_length)
         self.sampling_params = dict(sampling_params)
         self.calculate_log_probs = calculate_log_probs
-        self.bundle = str(Path(bundle or os.environ["SEVENTASK_BUNDLE"]).resolve())
-        self.bridge_python = str(bridge_python or os.environ["SEVENTASK_BRIDGE_PYTHON"])
         self.trace_dir = str(trace_dir) if trace_dir is not None else os.environ.get("SEVENTASK_TRACE_DIR")
-        self.shared_tasks_dir = str(Path(shared_tasks_dir).resolve()) if shared_tasks_dir else None
         self.ct_builder = QwenContinuousTokenBuilder(
             tokenizer,
             chat_template_kwargs={"enable_thinking": bool(enable_thinking)},
@@ -124,7 +97,6 @@ class KtrlSharedAgent:
         self.enable_thinking = bool(enable_thinking)
         self.open_think_id = _single_token_id(tokenizer, "<think>")
         self.close_think_id = _single_token_id(tokenizer, "</think>")
-        self.shared_tasks = _import_shared_tasks(self.shared_tasks_dir)
 
     def _answer_tokens(self, generated: list[int]) -> list[int] | None:
         """Tokens after the thought, or None if the thought was never closed."""
@@ -177,20 +149,10 @@ class KtrlSharedAgent:
         policy_version: str,
         base_seed: int,
     ) -> dict[str, Any]:
-        task = extra_info["benchmark_task"]
-        _check_bundle_lock(self.bundle, extra_info["asset_sha256"], self.shared_tasks_dir)
         policy_step = parse_policy_version_int(policy_version)
 
         t_env0 = time.monotonic()
-        ep = await asyncio.to_thread(
-            self.shared_tasks.SharedEpisode,
-            task,
-            extra_info["game"],
-            extra_info["split"],
-            self.bundle,
-            self.bridge_python,
-            dict(os.environ),
-        )
+        ep = await asyncio.to_thread(self.make_environment, dict(prompt=list(raw_prompt), extra_info=extra_info))
         env_s = time.monotonic() - t_env0
         llm_s = 0.0
         session = uuid4().hex
@@ -199,8 +161,7 @@ class KtrlSharedAgent:
         exception_text: str | None = None
 
         try:
-            if list(raw_prompt) != ep.messages:
-                raise ValueError("Dataset and live reset prompts disagree")
+            info = dict(getattr(ep, "info", {}))
             prompt = await asyncio.to_thread(
                 self.ct_builder.build_initial_tokens,
                 ep.messages,
@@ -213,7 +174,7 @@ class KtrlSharedAgent:
             mask: list[int] = []
             logp: list[float] | None = [] if self.calculate_log_probs else None
             cap = self.response_length
-            limit = int(self.shared_tasks.TASKS[task]["max_action_tokens"])
+            limit = int(ep.max_action_tokens)
             versions: dict[str, int] = {}
 
             try:
@@ -250,19 +211,6 @@ class KtrlSharedAgent:
                     generated = list(gen_ids)
                     answer = self._answer_tokens(generated)
                     unclosed = answer is None
-                    t_step0 = time.monotonic()
-                    if unclosed:
-                        _, _, done = await asyncio.to_thread(ep.invalid_thought)
-                    else:
-                        suffix = [
-                            tok
-                            for tok in answer
-                            if tok not in (self.tokenizer.eos_token_id, self.tokenizer.pad_token_id)
-                        ]
-                        action = self.tokenizer.decode(suffix, skip_special_tokens=False).strip()
-                        _, _, done = await asyncio.to_thread(ep.step, action)
-                    env_s += time.monotonic() - t_step0
-
                     turns.append(
                         dict(
                             unclosed_think=unclosed,
@@ -274,14 +222,30 @@ class KtrlSharedAgent:
                             },
                         )
                     )
+                    known = len(ep.messages)
+                    t_step0 = time.monotonic()
+                    if unclosed:
+                        done = await asyncio.to_thread(ep.step, None)
+                    else:
+                        suffix = [
+                            tok
+                            for tok in answer
+                            if tok not in (self.tokenizer.eos_token_id, self.tokenizer.pad_token_id)
+                        ]
+                        action = self.tokenizer.decode(suffix, skip_special_tokens=False).strip()
+                        done = await asyncio.to_thread(ep.step, action)
+                    env_s += time.monotonic() - t_step0
+
                     if done:
-                        reason = "env_done" if ep.state.get("done") else "turn_limit"
+                        reason = getattr(ep, "stop_reason", "env_done")
                         break
 
+                    if len(ep.messages) < known + 2 or ep.messages[known]["role"] != "assistant":
+                        raise ValueError("step() must append the assistant message and at least one reply to messages")
                     merged, next_mask, next_logp = await asyncio.to_thread(
                         ct_merge_context_msg,
                         self.ct_builder,
-                        ep.messages[:-1],
+                        ep.messages[: known + 1],
                         ep.messages,
                         ids,
                         mask,
@@ -300,7 +264,9 @@ class KtrlSharedAgent:
                     raise
 
             t_fin0 = time.monotonic()
-            score = float(await asyncio.to_thread(ep.final_reward))
+            score = float(await asyncio.to_thread(ep.reward))
+            if not math.isfinite(score):
+                raise ValueError(f"The environment returned the reward {score}")
             env_s += time.monotonic() - t_fin0
 
             response_ids = ids[len(prompt) :]
@@ -317,7 +283,7 @@ class KtrlSharedAgent:
                 trace_path.mkdir(parents=True, exist_ok=True)
                 trace = dict(
                     purpose=extra_info.get("purpose", "train"),
-                    game=extra_info["game"],
+                    **info,
                     turns=turns,
                     prompt_tokens=len(prompt),
                     response_mask=mask,
@@ -331,8 +297,7 @@ class KtrlSharedAgent:
             return dict(
                 uid=uid,
                 group=group,
-                game=extra_info["game"],
-                benchmark_task=task,
+                **info,
                 prompt=prompt,
                 response=response_ids,
                 response_mask=mask,
@@ -341,7 +306,7 @@ class KtrlSharedAgent:
                 policy_version=policy_version,
                 weight_version_min=versions.get("min_global_steps", policy_step),
                 weight_version_max=versions.get("max_global_steps", policy_step),
-                action_turns=ep.turn,
+                action_turns=len(turns),
                 stop_reason=reason,
                 unclosed_think=sum(1 for t in turns if t["unclosed_think"]),
                 at_token_cap_turns=sum(1 for t in turns if t["at_token_cap"]),
@@ -350,6 +315,8 @@ class KtrlSharedAgent:
                 env_interaction_s=env_s,
                 session=session,
                 turns=turns,
+                info=info,
+                exception=exception_text,
             )
         finally:
             await asyncio.to_thread(ep.close)
@@ -384,19 +351,17 @@ def run_multiturn_rollout_and_score(
 
     async def _driver() -> list[dict[str, Any]]:
         sem = asyncio.Semaphore(cap)
-        agent = KtrlSharedAgent(
+        agent = MultiturnAgent(
             tokenizer=tokenizer,
             client=client,
+            make_environment=environment_factory(mt),
             semaphore=sem,
             prompt_length=inputs["max_prompt_tokens"],
             response_length=inputs["max_response_tokens"],
             sampling_params=sampling_params,
             calculate_log_probs=plan["rollout"].get("calculate_log_probs", True),
             enable_thinking=bool(rollout_cfg.get("enable_thinking", True)),
-            bundle=mt.get("bundle"),
-            bridge_python=mt.get("bridge_python"),
             trace_dir=mt.get("trace_dir"),
-            shared_tasks_dir=mt.get("shared_tasks_dir"),
         )
         coros = []
         for wave in range(answers):
@@ -423,8 +388,10 @@ def run_multiturn_rollout_and_score(
     for ep in episodes:
         _write_json(
             rollout_dir / f"{ep['uid']}-summary.json",
-            {k: v for k, v in ep.items() if k not in ("prompt", "response", "response_mask", "rollout_logprobs")},
+            {k: v for k, v in ep.items() if k not in ("prompt", "response", "response_mask", "rollout_logprobs", "info")},
         )
+    if all(ep["stop_reason"] == "exception" for ep in episodes):
+        raise RuntimeError(f"Every episode failed. The first one stopped with {episodes[0]['exception']}")
 
     t_adv0 = time.time_ns()
     normalize = plan["algorithm_params"]["norm_adv_by_std_in_grpo"]
@@ -451,8 +418,7 @@ def run_multiturn_rollout_and_score(
         details.append(
             dict(
                 uid=ep["uid"],
-                game=ep["game"],
-                benchmark_task=ep["benchmark_task"],
+                **ep["info"],
                 score=ep["reward"],
                 overlong_reward=0.0,
                 reward=ep["reward"],

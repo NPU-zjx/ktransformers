@@ -9,6 +9,7 @@ from pathlib import Path
 
 import yaml
 
+from ktrl.trainer.precision_gate import digest
 from ktrl.workers.rollout.sglang.config import plan_rollout
 
 from .fields import fields, integer, path_from, require
@@ -238,12 +239,30 @@ def load_rollout_config(config_path):
     return plan_rollout(group.get("rollout", {}), model, path.parent, rollout_placement)
 
 
+SEVENTASK_FIELDS = ("task", "split", "start_index", "shared_tasks_dir", "bundle", "bridge_python")
+
+
+def plan_extension(raw, label, recipe_dir):
+    """A class or function in a Python file outside ktrl. The hash lets a run notice that the file changed."""
+    cfg = fields(raw, label, ("path", "name", "kwargs"))
+    path = path_from(cfg.get("path"), f"{label}.path", recipe_dir)
+    if not path.is_file():
+        raise ValueError(f"{label}.path: missing file {path}")
+    name, kwargs = cfg.get("name"), cfg.get("kwargs")
+    if not isinstance(name, str) or not name.isidentifier():
+        raise ValueError(f"{label}.name must be the name of a class or function in {path}")
+    if kwargs is not None and (not isinstance(kwargs, dict) or not all(isinstance(key, str) for key in kwargs)):
+        raise ValueError(f"{label}.kwargs must be a mapping with text keys")
+    return {"path": str(path), "name": name, "kwargs": kwargs or {}, "sha256": digest(path)}
+
+
 def _plan_multiturn(raw, recipe_dir):
     cfg = fields(
         raw,
         "multiturn",
         (
             "enabled",
+            "environment",
             "task",
             "split",
             "start_index",
@@ -263,10 +282,17 @@ def _plan_multiturn(raw, recipe_dir):
         raise ValueError("multiturn.enabled must be boolean")
     if not enabled:
         return {"enabled": False}
-    # The environment of an episode comes from its data row. task and start_index state what the data file
+    environment = None
+    if cfg.get("environment") is not None:
+        environment = plan_extension(cfg["environment"], "multiturn.environment", recipe_dir)
+        unused = [key for key in SEVENTASK_FIELDS if cfg.get(key) is not None]
+        if unused:
+            raise ValueError(f"multiturn.environment replaces the SevenTask environments, which use {', '.join(unused)}. "
+                             "Pass settings through environment.kwargs")
+    # A SevenTask data row names its own environment. task and start_index state what the data file
     # should contain and are compared with it before the service starts. split is a free note.
     task, split, start_index = cfg.get("task"), cfg.get("split"), cfg.get("start_index")
-    if not isinstance(task, str) or not task.strip():
+    if environment is None and (not isinstance(task, str) or not task.strip()):
         raise ValueError("multiturn.task must be a nonempty string")
     if split is not None and (not isinstance(split, str) or not split.strip()):
         raise ValueError("multiturn.split must be a nonempty string")
@@ -292,6 +318,7 @@ def _plan_multiturn(raw, recipe_dir):
         raise ValueError("multiturn.verify_param_change must be boolean")
     return {
         "enabled": True,
+        "environment": environment,
         "task": task,
         "split": split,
         "start_index": start_index,

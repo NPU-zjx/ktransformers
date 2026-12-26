@@ -39,21 +39,48 @@ actor_rollout_ref:
 
 ## 多轮环境训练的 `multiturn` 字段
 
-每条数据用哪个环境，由数据行的 `extra_info.benchmark_task` 决定。配方里的 `task` 不会切换环境，只用来核对。
+不写 `environment` 时，使用 SevenTask 的 ALFWorld、ScienceWorld、EnvScaler。每条数据用哪个环境，由数据行的 `extra_info.benchmark_task` 决定。配方里的 `task` 不会切换环境，只用来核对。
 
 | 字段 | 作用 |
 |---|---|
 | `enabled` | 打开多轮训练 |
-| `task` | 数据所属的环境名。启动服务前逐行核对，不一致就报错 |
-| `start_index` | 可选。数据文件第一行在原任务池中的序号，与数据的 `extra_info.index` 核对。不会跳过数据 |
-| `split` | 可选的说明文字，不影响运行。数据实际的 split 记录在 `prompt-provenance.json` |
-| `shared_tasks_dir`、`bundle`、`bridge_python` | 环境代码、环境数据和启动环境用的解释器 |
+| `environment` | 可选，[接入自己的环境](#接入自己的环境)。写了它，下面标有 SevenTask 的字段就不能再写 |
+| `task` | SevenTask：数据所属的环境名。启动服务前逐行核对，不一致就报错 |
+| `start_index` | SevenTask，可选。数据文件第一行在原任务池中的序号，与数据的 `extra_info.index` 核对。不会跳过数据 |
+| `split` | SevenTask，可选的说明文字，不影响运行。数据实际的 split 记录在 `prompt-provenance.json` |
+| `shared_tasks_dir`、`bundle`、`bridge_python` | SevenTask：环境代码、环境数据和启动环境用的解释器 |
 | `client_semaphore_cap` | 同时进行的生成请求上限，不能小于 `max_running_requests` |
 | `observer_level` | 目前只支持 `formal` |
 | `disable_kt_phase_profile` | 目前只能是 `true`，多轮不记录 KT 分阶段耗时 |
 | `formal_observer_dir`、`trace_dir`、`verify_param_change` | 可选的显存记录、逐回合记录和参数变化检查 |
 
 `rollout.enable_thinking: false` 时，模型直接输出的内容就是动作。为 `true` 时，动作取 `</think>` 之后的内容，没有写完思考的回合不执行动作。
+
+### 接入自己的环境
+
+写一个类，在配方里填它的路径和名字，不用改 `ktrl/`。完整例子是 [guess_number.py](guess_number.py)。
+
+```yaml
+multiturn:
+  enabled: true
+  environment:
+    path: guess_number.py  # 相对路径以配方所在目录为准
+    name: GuessNumber
+    kwargs: {turns: 8}  # 可选，传给类的构造函数
+```
+
+训练数据是 JSON Lines 或 parquet，按文件顺序使用。每行要有 `prompt`，`extra_info` 可选，两者会原样传给环境：
+
+```json
+{"prompt": [{"role": "user", "content": "Guess my number between 1 and 100."}], "extra_info": {"target": 37}}
+```
+
+每局新建一个对象，要提供的成员见 [environment.py](../../ktrl/trainer/multiturn/environment.py)。需要注意：
+
+- `step(action)` 每次往 `messages` 末尾追加一条 assistant 消息和至少一条回复，不能改前面的内容。`action` 为 `None` 表示思考没有写完。
+- 不同的局在不同线程里同时运行。占用 CPU 多的环境请放到单独的进程。
+- 一局中途出错时，记为 `exception`，按当时的 `reward()` 计分。一轮里所有局都出错就停止训练。
+- 环境文件的 SHA256 写入 `resolved-plan.json`，训练中途改动这个文件会停止训练。它引用的其他文件不检查，同目录的模块也不会自动加入搜索路径，需要时设置 `PYTHONPATH`。
 
 ## 长时间驻留的多卡 Rollout
 

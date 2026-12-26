@@ -217,7 +217,7 @@ def check_multiturn_rows(rows, name, task, start_index):
 
 
 def prepare_multiturn(out, model, data_file, count, max_prompt_tokens, *, task, start_index=None, enable_thinking=True):
-    """Freeze sequential SevenTask multi-turn prompts without shuffling."""
+    """Freeze the first multi-turn prompts of the file without shuffling. task is None for a custom environment."""
     from transformers import AutoTokenizer
     from ktrl.trainer.multiturn.continuous_token import QwenContinuousTokenBuilder
 
@@ -227,18 +227,24 @@ def prepare_multiturn(out, model, data_file, count, max_prompt_tokens, *, task, 
     if data_path.suffix == ".parquet":
         import pyarrow.parquet as pq
 
-        raw_rows = pq.read_table(data_path, columns=["data_source", "agent_name", "prompt", "extra_info"]).to_pylist()
+        columns = ["data_source", "agent_name", "prompt", "extra_info"]
+        if task is None:
+            columns = [name for name in columns if name in pq.read_schema(data_path).names]
+        raw_rows = pq.read_table(data_path, columns=columns).to_pylist()
     else:
         raw_rows = [json.loads(line) for line in data_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     if len(raw_rows) < count:
         raise ValueError(f"Need {count} sequential multiturn rows, found {len(raw_rows)}")
-    check_multiturn_rows(raw_rows[:count], data_path.name, task, start_index)
+    if task is not None:
+        check_multiturn_rows(raw_rows[:count], data_path.name, task, start_index)
     selected = []
     for index in range(count):
         row = raw_rows[index]
-        if row.get("agent_name") != "seventask_shared":
+        if task is not None and row.get("agent_name") != "seventask_shared":
             raise ValueError(f"Row {index} has unexpected agent_name={row.get('agent_name')!r}")
-        extra = row["extra_info"]
+        extra = row["extra_info"] if task is not None else row.get("extra_info") or {}
+        # Only SevenTask guarantees that extra_info.index is a unique number.
+        dataset_row = int(extra.get("index", index)) if task is not None else index
         ids = builder.build_initial_tokens(row["prompt"])
         if not 0 < len(ids) <= max_prompt_tokens:
             raise ValueError(f"Row {index} initial prompt tokens {len(ids)} exceeds max_prompt_tokens={max_prompt_tokens}")
@@ -247,9 +253,9 @@ def prepare_multiturn(out, model, data_file, count, max_prompt_tokens, *, task, 
                 prompt=ids,
                 raw_prompt=row["prompt"],
                 extra_info=extra,
-                data_source=row["data_source"],
-                dataset_row=int(extra.get("index", index)),
-                group=f"dataset-row-{int(extra.get('index', index))}",
+                data_source=row.get("data_source"),
+                dataset_row=dataset_row,
+                group=f"dataset-row-{dataset_row}",
             )
         )
     write(out / "prompts.json", selected)
@@ -263,7 +269,7 @@ def prepare_multiturn(out, model, data_file, count, max_prompt_tokens, *, task, 
             dataset_row_order=[row["dataset_row"] for row in selected],
             mode="multiturn_sequential",
             task=task,
-            splits=sorted({row["extra_info"]["split"] for row in selected}),
+            splits=sorted({row["extra_info"]["split"] for row in selected}) if task is not None else None,
             responses="must be generated live",
         ),
     )
