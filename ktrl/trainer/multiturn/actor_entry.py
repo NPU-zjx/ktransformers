@@ -78,6 +78,8 @@ class FormalActorCallback(ResidentCallback):
 
         self.phase_timings = {"round_index": self.round_index, "start_step": self.start_step}
         self.event("begin", wrappers=expert_layers, cpu_owned=len(cpu))
+        # A resumed first round loads Adam state onto CUDA. Later rounds left it parked.
+        self.park_optimizer(state.global_step)
 
         t_old0 = time.monotonic()
         self.set_allocator_phase("old_log_prob")
@@ -88,6 +90,7 @@ class FormalActorCallback(ResidentCallback):
         self.set_allocator_phase("train")
 
     def on_pre_optimizer_step(self, args, state, control, optimizer, **kwargs):
+        self.restore_optimizer(state.global_step)
         save(
             self.out / f"preoptimizer-rank{self.rank}.json",
             {

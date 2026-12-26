@@ -4,6 +4,7 @@ One Actor process serves many rollouts. After the optimizer steps of a rollout i
   1. exports the weights and parks its GPU state, so that the rollout can use the memory;
   2. waits until the controller has published the weights, then retires the CPU compute copy;
   3. waits for the next batch, restores its state and starts the next round.
+With actor.defer_optimizer_restore, optimizer state returns only for optimizer.step().
 A subclass supplies finish_round and may override the hooks.
 """
 import json
@@ -84,6 +85,19 @@ class ResidentCallback(TrainerCallback):
     def set_allocator_phase(self, name):
         if self.allocator_adapter is not None:
             self.allocator_adapter._seventask_allocator_phase = name
+
+    def park_optimizer(self, step):
+        """Keep deferred optimizer state on CPU during the backward passes. No effect unless the recipe defers it."""
+        parked = self.trainer.rollout_state_parking.park_optimizer(self.trainer.optimizer)
+        if parked:
+            self.event("optimizer_state_parked", optimizer_step=step, **parked)
+
+    def restore_optimizer(self, step):
+        """Return deferred optimizer state to CUDA before anything reads its values."""
+        restored = self.trainer.rollout_state_parking.restore_optimizer()
+        if restored:
+            self.event("optimizer_state_restored", optimizer_step=step, **restored)
+            self.phase_timings["optimizer_restore_s"] = restored["seconds"]
 
     @property
     def single_packed_pool(self):
@@ -168,6 +182,7 @@ class ResidentCallback(TrainerCallback):
         self.event("cuda_gradients_released", bytes=released, optimizer_step=state.global_step)
         control.should_save = False
         if state.global_step < self.target_step:
+            self.park_optimizer(state.global_step)
             return control
         if not self.resident_rounds:
             control.should_training_stop, control.should_save = True, self.save_on_exit

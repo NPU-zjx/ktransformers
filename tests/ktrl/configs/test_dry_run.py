@@ -78,6 +78,28 @@ class DryRunTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("gradient_parking", result.stderr)
 
+    def test_defer_optimizer_restore(self):
+        actor = self.config["actor_rollout_ref"]["actor"]
+        key, offload = "defer_optimizer_restore", "offload_gpu_state_during_rollout"
+        for value in (None, False, True):
+            with self.subTest(value=value):
+                actor[offload] = True
+                if value is not None:
+                    actor[key] = value
+                result = self.invoke("--dry-run")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                planned = json.loads(result.stdout)["actor"]
+                if value:
+                    self.assertIs(planned[key], True)
+                else:
+                    self.assertNotIn(key, planned)
+        for value, parked in ((True, False), ("true", True), (1, True), (None, True)):
+            with self.subTest(value=value, parked=parked):
+                actor.update({key: value, offload: parked})
+                result = self.invoke("--dry-run")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(key, result.stderr)
+
     def test_resume_audit_is_an_optional_boolean(self):
         result = self.invoke("--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)

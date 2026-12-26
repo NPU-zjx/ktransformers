@@ -145,7 +145,9 @@ def build_trainer(trainer_cls, evidence, model, args, save_model_only=False):
         param_dtype=torch.bfloat16,
         reduce_dtype=getattr(torch, plan["actor"]["mixed_precision_policy"]["reduce_dtype"]))
     evidence.trainer = trainer
-    trainer.rollout_state_parking = GPUStateParking(slab_bytes=plan["actor"]["parking_slab_mib"] * 2**20)
+    trainer.rollout_state_parking = GPUStateParking(
+        slab_bytes=plan["actor"]["parking_slab_mib"] * 2**20,
+        defer_optimizer=plan["actor"].get("defer_optimizer_restore", False))
     # Trainer initializes the FSDP plugin in sharded mode and rejects model-only
     # saves in that mode. Enable them after selecting the native full export.
     plugin.set_state_dict_type("FULL_STATE_DICT")

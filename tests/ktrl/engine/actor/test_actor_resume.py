@@ -12,6 +12,7 @@ import torch
 from ktrl.workers.engine.fsdp.optim.master_adamw import MasterAdamW
 from ktrl.trainer.multiturn.actor_entry import FormalActorCallback
 from ktrl.trainer.resume import check_resume_proof, verify_actor_resume
+from ktrl.workers.engine.fsdp.memory.residency import GPUStateParking
 
 
 def make_actor():
@@ -145,7 +146,9 @@ class MultiturnResumeTest(unittest.TestCase):
         actor.check_model = lambda model, state: ([], [
             ("model.layers.0.self_attn.q_proj.weight", self.model["q_proj"]), ("model.layers.0.mlp.gate.weight", self.model["gate"])])
         actor.event = lambda *a, **k: None
-        actor.trainer = SimpleNamespace(lr_scheduler=SimpleNamespace(last_epoch=epoch), freeze_old_logp=calls.append)
+        actor.trainer = SimpleNamespace(
+            lr_scheduler=SimpleNamespace(last_epoch=epoch), freeze_old_logp=calls.append,
+            optimizer=optimizer or self.optimizer, rollout_state_parking=GPUStateParking())
         try:
             actor.on_train_begin(None, SimpleNamespace(global_step=step), None, self.model, optimizer or self.optimizer)
         finally:

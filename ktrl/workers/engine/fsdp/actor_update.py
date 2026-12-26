@@ -96,6 +96,8 @@ class Evidence(ResidentCallback):
         assert all(id(p) in membership for _, p in owned)
         self.samples = self.sample_parameters(shards)
         if self.start_step:
+            # The audit reads Adam values.
+            self.restore_optimizer(state.global_step)
             proof = verify_actor_resume(
                 optimizer=optimizer, samples={name: p for _, name, p in self.samples},
                 step=self.start_step,
@@ -106,6 +108,7 @@ class Evidence(ResidentCallback):
                 restored_step=self.start_step,scheduler_epoch=trainer.lr_scheduler.last_epoch,
                 **proof,verified_before_backward=True,
                 resident=bool(self.resident_rounds),pid=os.getpid()))
+        self.park_optimizer(state.global_step)
         save(self.out / f"inventory-rank{self.rank}.json", dict(
             fsdp2=True, kt=True, wrappers=len(model._kt_wrappers), cpu_parameters=[
                 {"name":n, "shape":list(p.shape), "dtype":str(p.dtype),"device":str(p.device)} for n,p in cpu],
@@ -133,6 +136,7 @@ class Evidence(ResidentCallback):
         pre_c0 = time.process_time_ns()
         assert self.trainer.scale_checks == self.plan["gradient_accumulation_steps"]
         assert self.trainer.clip_contract_verified, 'Native unified clipping contract was not verified'
+        self.restore_optimizer(state.global_step)
         sample_t0 = time.perf_counter_ns()
         self.before = []
         self.master_before = []

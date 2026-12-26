@@ -55,8 +55,11 @@ class GPUStateParking:
     Parking is allowed only after export/checks at a synchronized idle boundary.
     No model/optimizer operation may run until restore() has completed. The
     device tensors, DTensors, shapes, strides, and optimizer keys are unchanged.
+
+    With defer_optimizer, restore() returns the parameters only. Optimizer state
+    stays on CPU through the backward passes, until restore_optimizer().
     """
-    def __init__(self, slab_bytes=0):
+    def __init__(self, slab_bytes=0, defer_optimizer=False):
         if type(slab_bytes) is not int or slab_bytes < 0:
             raise ValueError('slab_bytes must be a nonnegative integer')
         self.slab_bytes = slab_bytes
@@ -64,6 +67,8 @@ class GPUStateParking:
         self.parked = []
         self.slabs = []
         self._slab_layout = None
+        # Separate buffers, because the two groups are restored at different times.
+        self.optimizer_parking = GPUStateParking(slab_bytes) if defer_optimizer else None
 
     def _prepare_slabs(self, specifications):
         layout = tuple(specifications)
@@ -101,14 +106,40 @@ class GPUStateParking:
             else:
                 view.copy_(buffer, non_blocking=True)
 
-    @torch.no_grad()
+    @staticmethod
+    def _optimizer_tensors(optimizer):
+        return [v for state in optimizer.state.values() for v in state.values()
+                if isinstance(v, torch.Tensor)]
+
     def park(self, model, optimizer):
-        if self.parked:
+        deferred = self.optimizer_parking
+        if self.parked or (deferred is not None and deferred.parked):
             raise RuntimeError('Actor state is already parked')
+        parameters = list(model.parameters())
+        if deferred is None:
+            return self._park(parameters + self._optimizer_tensors(optimizer))
+        result = self._park(parameters)
+        state = deferred._park(self._optimizer_tensors(optimizer))
+        for key in ('bytes', 'storages', 'slabs', 'copy_seconds', 'seconds'):
+            result[key] += state[key]
+        return dict(result, optimizer_bytes=state['bytes'])
+
+    def park_optimizer(self, optimizer):
+        """Move deferred optimizer state to CPU before backward. None if nothing moved."""
+        deferred = self.optimizer_parking
+        if deferred is None or deferred.parked:
+            return None
+        tensors = [t for t in self._optimizer_tensors(optimizer) if t.device.type == 'cuda']
+        return deferred._park(tensors) if tensors else None
+
+    def restore_optimizer(self):
+        """Return deferred optimizer state to CUDA before anything reads it."""
+        deferred = self.optimizer_parking
+        return deferred.restore() if deferred is not None and deferred.parked else None
+
+    @torch.no_grad()
+    def _park(self, tensors):
         begin = time.perf_counter()
-        tensors = list(model.parameters())
-        tensors.extend(v for state in optimizer.state.values() for v in state.values()
-                       if isinstance(v, torch.Tensor))
         if self.slab_bytes:
             specifications = {}
             for tensor in tensors:

@@ -78,7 +78,8 @@ class RoundsTest(unittest.TestCase):
         evidence = cls(self.root / f"round-{round_index:02d}/actor", Rows())
         log = self.calls.append
         parking = SimpleNamespace(
-            parked=True, park=lambda *a: log("gpu:park") or {}, restore=lambda: log("gpu:restore") or {})
+            parked=True, park=lambda *a: log("gpu:park") or {}, restore=lambda: log("gpu:restore") or {},
+            park_optimizer=lambda optimizer: None, restore_optimizer=lambda: None)  # What they return without deferral.
         evidence.trainer = SimpleNamespace(
             optimizer="optimizer", args=SimpleNamespace(), seen=["old"], state=SimpleNamespace(global_step=round_index * STEPS),
             lr_scheduler=SimpleNamespace(last_epoch=round_index * STEPS), rollout_state_parking=parking,
@@ -212,6 +213,37 @@ class RoundsTest(unittest.TestCase):
             evidence = self.actor(cls)
             control = self.end_step(evidence, step=1)
             self.assertEqual((self.calls, control.should_training_stop, control.should_save), ([], False, False))
+
+    def test_deferred_optimizer_state_is_parked_between_steps(self):
+        for cls in ACTORS:
+            with self.subTest(cls=cls.__name__):
+                evidence = self.actor(cls)
+                fields = {}
+                evidence.event = lambda phase, **values: fields.update({phase: values})
+                evidence.trainer.rollout_state_parking.park_optimizer = (
+                    lambda optimizer: self.calls.append(f"park:{optimizer}") or dict(bytes=8, seconds=0.1))
+                evidence.trainer.rollout_state_parking.restore_optimizer = (
+                    lambda: self.calls.append("restore") or dict(bytes=8, seconds=0.2))
+                self.calls.clear()
+                evidence.restore_optimizer(0)
+                self.end_step(evidence, step=1)
+                self.assertEqual(self.calls, ["restore", "park:optimizer"])
+                self.assertEqual(evidence.phase_timings["optimizer_restore_s"], 0.2)
+                self.assertEqual(fields["optimizer_state_restored"], dict(optimizer_step=0, bytes=8, seconds=0.2))
+                self.assertEqual(fields["optimizer_state_parked"], dict(optimizer_step=1, bytes=8, seconds=0.1))
+                # After the last step the whole state is exported and parked for the rollout, as without deferral.
+                self.calls.clear()
+                evidence.resident_rounds = None
+                self.end_step(evidence)
+                self.assertEqual(self.calls, [])
+
+    def test_multi_turn_restores_before_the_step(self):
+        evidence = self.actor(FormalActorCallback)
+        evidence.event = lambda phase, **fields: self.calls.append(phase)
+        evidence.trainer.grad_norm = 1.0
+        evidence.trainer.rollout_state_parking.restore_optimizer = lambda: dict(bytes=8, seconds=0.2)
+        evidence.on_pre_optimizer_step(None, SimpleNamespace(global_step=0), None, SimpleNamespace(param_groups=[dict(lr=1e-6)]))
+        self.assertEqual(self.calls, ["optimizer_state_restored", "optimizer_start"])
 
     def test_a_single_run_ends_without_waiting(self):
         for cls, saves in ((Evidence, True), (FormalActorCallback, False)):
@@ -368,6 +400,18 @@ class RoundsTest(unittest.TestCase):
 
 
 class SetupTest(unittest.TestCase):
+    def test_the_recipe_selects_deferred_optimizer_restore(self):
+        for option in ({}, dict(defer_optimizer_restore=True)):
+            with self.subTest(option=option):
+                plan = dict(rollout_correction=None, actor=dict(
+                    parking_slab_mib=0, mixed_precision_policy=dict(reduce_dtype="bfloat16"), **option))
+                plugin = SimpleNamespace(set_state_dict_type=lambda kind: None)
+                trainer = SimpleNamespace(args=SimpleNamespace(), accelerator=SimpleNamespace(
+                    state=SimpleNamespace(fsdp_plugin=plugin)))
+                evidence = SimpleNamespace(plan=plan, data=None, resident_rounds=2)
+                setup.build_trainer(lambda *a, **k: trainer, evidence, model=None, args=None)
+                self.assertEqual(trainer.rollout_state_parking.optimizer_parking is not None, bool(option))
+
     def test_round_and_step_follow_the_checkpoint(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

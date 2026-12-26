@@ -72,7 +72,7 @@ def plan_actor(config, placement):
         "strategy", "world_size", "training_scope", "kt_num_gpu_experts",
         "kt_num_threads", "kt_threadpool_count", "nonexpert_parameter_dtype", "reduce_dtype",
         "gradient_accumulation_dtype", "learning_rate", "ppo_mini_batch_size", "ppo_epochs",
-        "shuffle", "data_loader_seed", "offload_gpu_state_during_rollout",
+        "shuffle", "data_loader_seed", "offload_gpu_state_during_rollout", "defer_optimizer_restore",
         "retire_cpu_gradients_during_rollout", "parking_slab_mib", "exclusive_cpu_packed_weights",
         "stream_cpu_expert_publication", "reclaim_actor_packed_pages",
         "retire_actor_bf16_compute_copy", "bf16_restore_threads", "publication",
@@ -98,6 +98,9 @@ def plan_actor(config, placement):
     offload = config.get("offload_gpu_state_during_rollout", False)
     if type(offload) is not bool:
         raise ValueError(f"{label}.offload_gpu_state_during_rollout must be boolean")
+    defer_optimizer = _boolean(config.get("defer_optimizer_restore", False), f"{label}.defer_optimizer_restore")
+    if defer_optimizer and not offload:
+        raise ValueError(f"{label}.defer_optimizer_restore requires offload_gpu_state_during_rollout=true")
     retire = config.get("retire_cpu_gradients_during_rollout", False)
     if type(retire) is not bool:
         raise ValueError(f"{label}.retire_cpu_gradients_during_rollout must be boolean")
@@ -224,6 +227,7 @@ def plan_actor(config, placement):
         },
         "update_optimization": update_opt,
         **({"gradient_parking": parking} if parking["enabled"] else {}),
+        **({"defer_optimizer_restore": True} if defer_optimizer else {}),
         **({"hot_experts_per_layer": hot} if hot else {}),
         **({"hot_expert_control": True} if control else {}),
         "reclaim_actor_packed_pages": reclaim_packed,

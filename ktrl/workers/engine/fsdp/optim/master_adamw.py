@@ -12,6 +12,15 @@ def _local(tensor):
     return tensor.to_local() if hasattr(tensor, "to_local") else tensor
 
 
+def _refuse_parked_state(state):
+    # A parked CUDA storage has zero bytes. Stepping on it would read freed memory.
+    for key, value in state.items():
+        if torch.is_tensor(value) and value.device.type == "cuda":
+            local = _local(value)
+            if local.numel() and not local.untyped_storage().nbytes():
+                raise RuntimeError(f"MasterAdamW.step() refused: optimizer {key} is parked on CPU; restore before stepping")
+
+
 def _normalize_cpu_step(value):
     if isinstance(value, bool):
         raise ValueError(f'Invalid CPU expert optimizer step: bool {value!r}')
@@ -192,6 +201,8 @@ class MasterAdamW(AdamW):
         gpu_custom = [(g, p, p.grad) for g in self.param_groups for p in g['params']
                       if id(p) not in self.cpu_ids and p.grad is not None
                       and (p.dtype != torch.float32 or self.gpu_precision[1] != torch.float32)]
+        for state in self.state.values():
+            _refuse_parked_state(state)
         for _, p, grad in owned:
             if getattr(p, '_ktrl_bf16_compute_retired', False):
                 raise RuntimeError('MasterAdamW.step() refused: CPU BF16 compute copy is retired; restore before stepping')
