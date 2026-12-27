@@ -40,7 +40,6 @@ class QARewardTest(unittest.TestCase):
         rows = [
             {"prompt": [1, 2, 3], "data_source": "hotpotqa", "reward_model": {"ground_truth": "yes"}},
             {"prompt": [1, 2, 3, 4, 5], "data_source": "hotpotqa", "reward_model": {"ground_truth": "no"}},
-            {"prompt": [1, 2], "data_source": "unknown", "reward_model": {"ground_truth": "x"}},
         ]
         selected = select_prompts(rows, lambda x: x, count=1, seed=7, max_prompt_tokens=4)
         self.assertEqual(len(selected), 1)

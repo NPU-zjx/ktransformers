@@ -57,6 +57,7 @@ KTRL 在 KT 原生推理和微调能力上实现同步在线 GRPO。`ktrl run` �
 | `math_reward.py` | 数学题奖励 |
 | `qa_reward.py` | HotpotQA 问答奖励 |
 | `sql_reward.py` | SQL 执行奖励 |
+| `custom_reward.py` | 调用配方里指定的打分函数 |
 
 ### `trainer/multiturn/`：多轮环境训练
 
@@ -203,7 +204,7 @@ Qwen3-30B-A3B 的同步在线 GRPO 已在四卡 RTX 4090 D 上完成 6 个在线
 ## 多轮如何自动接续
 
 1. [在线控制器](trainer/online_native.py) 从 base 策略 `v0` 启动 KT-SGLang，从配置指定的训练 Parquet 按 seed 打乱行号，每轮按配方取下一批题并现场生成回答。每个选中的数据行只消费一次。数据本身的重复题按原始行保留。
-2. [批次构造](trainer/online_batch.py) 直接读取服务返回的回答 token ID，按 data_source 计算数学、QA 或 SQL 奖励及组内 GRPO 优势。固定回答回放属于独立的 Actor 验证入口。
+2. [批次构造](trainer/online_batch.py) 直接读取服务返回的回答 token ID，按 data_source 计算数学、QA 或 SQL 奖励，或调用[配方里的打分函数](../examples/ktrl/README.md#打分函数)，再算组内 GRPO 优势。固定回答回放属于独立的 Actor 验证入口。
 3. 控制器等 rollout 排空并释放其显存，再把当轮批次交给 [FSDP2 Actor](workers/engine/fsdp/actor_update.py)。Actor 默认在整批更新前一次性计算并固定所有回答的 old logp，然后按 ppo_mini_batch_size 和 ppo_epochs 循环；每个 minibatch 按 GAS 完成反向、CPU/GPU 联合梯度裁剪和一次 AdamW 更新。所有 epoch 共享同一份只读 old logp。常驻模式在同一次 Trainer 调用中保留模型、优化器和调度器。
 4. Actor 完成本轮所有 minibatch/epoch 后导出一次模型权重。控制器恢复 rollout，通过[权重发布](weights/receiver/serving.py)将 CPU 专家直接加载到 CPU，并由原生 TP 加载器更新 GPU 参数。发布核对权重清单和每个 TP rank 的版本，重捕获 CUDA Graph。下一批用已发布的策略生成。整个批次优势均为零时记录并跳过优化器更新，策略版本保持不变。
 

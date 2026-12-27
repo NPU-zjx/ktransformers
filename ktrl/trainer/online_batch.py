@@ -11,11 +11,13 @@ import random
 import time
 
 from ktrl.trainer.algorithm.grpo import outcome_advantages
+from ktrl.trainer.reward.custom_reward import load_custom_reward
 from ktrl.trainer.reward.math_reward import compute_score
 from ktrl.trainer.reward.qa_reward import compute_qa_score
 from ktrl.trainer.reward.sql_reward import SqlReward, parse_ground_truth
 
-SUPPORTED_DATA_SOURCES = frozenset({"math_dapo", "hotpotqa", "synsql"})
+# The data_source values that each reward.name can score. A custom function gets every row.
+REWARD_SOURCES = {"auto": ("math_dapo", "hotpotqa"), "sql_execution": ("math_dapo", "hotpotqa", "synsql"), "custom": None}
 
 
 def write(path, data):
@@ -23,23 +25,30 @@ def write(path, data):
         json.dump(data, handle, ensure_ascii=False, allow_nan=False)
 
 
-def select_prompts(rows, tokenize, count, seed, max_prompt_tokens):
-    """Select a reproducible prefix of one shuffled dataset pass."""
+def select_prompts(rows, tokenize, count, seed, max_prompt_tokens, reward_name="auto"):
+    """Select a reproducible prefix of one shuffled dataset pass. Only prompts that are too long are skipped."""
+    sources = REWARD_SOURCES[reward_name]
     indices = list(range(len(rows)))
     random.Random(seed).shuffle(indices)
     selected = []
     for index in indices:
         row = rows[index]
+        source = row.get("data_source")
+        if sources is not None and source not in sources:
+            raise ValueError(f"Data row {index} has data_source {source!r}, but reward.name={reward_name} only scores "
+                             f"{', '.join(sources)}. Use reward.name={'sql_execution' if source == 'synsql' else 'custom'}")
         ground_truth = (row.get("reward_model") or {}).get("ground_truth")
-        if row.get("data_source") not in SUPPORTED_DATA_SOURCES or ground_truth is None:
-            continue
-        if row["data_source"] == "synsql":
+        if ground_truth is None:
+            raise ValueError(f"Data row {index} has no reward_model.ground_truth")
+        if sources is not None and source == "synsql":
             parse_ground_truth(ground_truth)
         ids = tokenize(row["prompt"])
         if not 0 < len(ids) <= max_prompt_tokens:
             continue
-        selected.append(dict(prompt=ids, ground_truth=ground_truth, data_source=row["data_source"],
+        selected.append(dict(prompt=ids, ground_truth=ground_truth, data_source=source,
                              dataset_row=index, group=f"dataset-row-{index}"))
+        if reward_name == "custom":
+            selected[-1]["extra_info"] = row.get("extra_info") or {}
         if len(selected) == count:
             break
     return selected
@@ -78,14 +87,19 @@ def file_sha256(path):
     return h.hexdigest()
 
 
-def prepare(out, model, parquet, count, seed, max_prompt_tokens, *, enable_thinking=True):
+def prepare(out, model, parquet, count, seed, max_prompt_tokens, *, enable_thinking=True, reward=None):
     from transformers import AutoTokenizer
+    reward = reward or {"name": "auto"}
+    columns = ["prompt", "reward_model", "data_source"]
+    if reward["name"] == "custom":
+        load_custom_reward(reward)  # A broken file should fail before the service starts.
+        columns.append("extra_info")
     tok = AutoTokenizer.from_pretrained(model, local_files_only=True)
-    rows = ParquetRows(parquet, columns=["prompt", "reward_model", "data_source"])
+    rows = ParquetRows(parquet, columns=columns)
     def tokenize(prompt):
         return tok.apply_chat_template(prompt, tokenize=True, add_generation_prompt=True, return_dict=False,
                                        enable_thinking=enable_thinking)
-    selected = select_prompts(rows, tokenize, count, seed, max_prompt_tokens)
+    selected = select_prompts(rows, tokenize, count, seed, max_prompt_tokens, reward["name"])
     if len(selected) != count:
         raise ValueError(f"Need {count} eligible dataset rows, found {len(selected)}")
     write(out/'prompts.json', selected)
@@ -105,12 +119,13 @@ def score(out, model):
     maximum = recipe['max_response_tokens']
     buffer = recipe['overlong_buffer_tokens']
     answers = recipe["responses_per_prompt"]
+    reward_config = recipe.get("reward", {"name": "auto"})
+    custom_scorer = load_custom_reward(reward_config) if reward_config["name"] == "custom" else None
     sql_scorer = None
-    if any(q.get("data_source") == "synsql" for q in prompts):
-        sql_config = recipe.get("reward", {})
-        if sql_config.get("name") != "sql_execution":
+    if custom_scorer is None and any(q.get("data_source") == "synsql" for q in prompts):
+        if reward_config["name"] != "sql_execution":
             raise ValueError("SynSQL requires reward.name=sql_execution and database_root")
-        sql_scorer = SqlReward(sql_config)
+        sql_scorer = SqlReward(reward_config)
     if len(prompts) != recipe["prompts_per_step"]:
         raise ValueError("Prompt count differs from the resolved recipe")
     rows, details = [], []
@@ -128,7 +143,9 @@ def score(out, model):
             assert meta['finish_reason']['type'] in ('stop','length')
             text = tok.decode(response, skip_special_tokens=True)
             source = question.get('data_source', 'math_dapo')
-            if source == 'synsql':
+            if custom_scorer is not None:
+                base = custom_scorer(question, text)
+            elif source == 'synsql':
                 base = sql_scorer(text, question['ground_truth'])
             elif source == 'hotpotqa':
                 base = compute_qa_score(text, question['ground_truth'])
@@ -189,12 +206,14 @@ def score(out, model):
           identical_answer_groups=identical_groups,filter_groups=False,
           rollout_importance_sampling=correction.get("rollout_is"), old_logp_source=old_logp_source,
           advantage_reference_max_error=max_error,
-          reward_config=recipe.get("reward", {"name": "auto"}),
+          reward_config=reward_config,
           score_histogram=dict(Counter(str(r['score']) for r in details)),
           reward_interval_ns=[started,reward_end], advantage_interval_ns=[reward_end,advantage_end],
           provenance='Live KT-SGLang output IDs including actual EOS; no text re-encoding.',
           policy_version=recipe['policy_version'],
           reward_recipe=(
+              f'{reward_config["function"]} from {reward_config["path"]}; overlong buffer={buffer}; maximum={maximum}'
+              if custom_scorer is not None else
               f'hotpotqa 0.9*F1+0.1*format; overlong buffer={buffer}; maximum={maximum}'
               if {q.get('data_source', 'math_dapo') for q in prompts} == {'hotpotqa'}
               else (f'synsql read-only execution match 0/1; overlong buffer={buffer}; maximum={maximum}'
@@ -285,12 +304,13 @@ if __name__ == '__main__':
     p.add_argument('--seed', type=int)
     p.add_argument('--max-prompt-tokens', type=int)
     p.add_argument('--disable-thinking', action='store_true')
+    p.add_argument('--reward', type=json.loads, help='The resolved reward entry as JSON')
     p.add_argument('--task')
     p.add_argument('--start-index', type=int)
     args = p.parse_args()
     if args.stage == 'prepare':
         prepare(args.out,args.model,args.parquet,args.prompt_count,args.seed,args.max_prompt_tokens,
-                enable_thinking=not args.disable_thinking)
+                enable_thinking=not args.disable_thinking, reward=args.reward)
     elif args.stage == 'prepare_multiturn':
         prepare_multiturn(args.out,args.model,args.parquet,args.prompt_count,args.max_prompt_tokens,
                           task=args.task, start_index=args.start_index,

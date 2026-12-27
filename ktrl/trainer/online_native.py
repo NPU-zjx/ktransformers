@@ -213,10 +213,12 @@ class Controller:
             if self.multiturn:
                 from ktrl.trainer.multiturn.environment import environment_factory
                 environment_factory(plan["multiturn"])  # A broken environment file should fail before the service starts.
-            if self.multiturn and plan["multiturn"]["environment"] is None:
-                args += ["--task", plan["multiturn"]["task"]]
-                if plan["multiturn"]["start_index"] is not None:
-                    args += ["--start-index", str(plan["multiturn"]["start_index"])]
+                if plan["multiturn"]["environment"] is None:
+                    args += ["--task", plan["multiturn"]["task"]]
+                    if plan["multiturn"]["start_index"] is not None:
+                        args += ["--start-index", str(plan["multiturn"]["start_index"])]
+            else:
+                args += ["--reward", json.dumps(plan["reward"])]
             run_worker(self.out, "prepare", args, runtime=self.runtime, omp_threads=self.omp_threads)
         self.prompts = read_json(self.out / "prompts.json")
         if self.multiturn:

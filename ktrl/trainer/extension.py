@@ -6,12 +6,11 @@ import sys
 from ktrl.trainer.precision_gate import digest
 
 
-def load_object(extension):
-    """`extension` is the resolved recipe entry: path, name, sha256. The file may not change during a run."""
-    path, name = extension["path"], extension["name"]
-    if digest(path) != extension["sha256"]:
+def load_object(path, name, sha256):
+    """`sha256` was taken when the recipe was read. The file may not change during a run."""
+    if digest(path) != sha256:
         raise RuntimeError(f"{path} changed after the recipe was read")
-    module_name = f"ktrl_extension_{extension['sha256'][:16]}"
+    module_name = f"ktrl_extension_{sha256[:16]}"
     if module_name not in sys.modules:
         spec = importlib.util.spec_from_file_location(module_name, path)
         module = sys.modules[module_name] = importlib.util.module_from_spec(spec)

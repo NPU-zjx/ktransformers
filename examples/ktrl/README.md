@@ -37,6 +37,42 @@ actor_rollout_ref:
 - `warmup_steps` 按 rollout 轮数计。设为 N 时，第 k 轮（从 0 计）的学习率系数为 (k+1)/(N+1)，第 N 轮起为 1。veRL 的首轮系数为 0，KTRL 要求每次发布的策略有变化，因此首轮取非零值。
 - `top_p` 小于 1 或启用 `top_k` 时，Actor 仍按完整词表归一化计算 logp，与截断后的采样分布不同。
 
+## 打分函数
+
+单轮训练用 `reward.name` 选择打分方式。多轮训练由环境给奖励，不能写 `reward`。
+
+| `reward.name` | 能打分的 `data_source` |
+|---|---|
+| `auto`（默认） | `math_dapo`、`hotpotqa` |
+| `sql_execution` | 上面两种，加上 `synsql`。其他字段见 [SynSQL.md](SynSQL.md) |
+| `custom` | 任意，由自己写的函数打分 |
+
+启动服务前会逐行检查要用的数据，遇到不能打分的 `data_source` 或没有答案的行就报错并给出行号。
+
+自己的打分函数写在一个 Python 文件里，不用改 `ktrl/`：
+
+```yaml
+reward:
+  name: custom
+  path: my_reward.py  # 相对路径以配方所在目录为准
+  function: compute_score
+  kwargs: {bonus: 0.1}  # 可选，传给函数
+```
+
+```python
+def compute_score(data_source, solution_str, ground_truth, extra_info=None, bonus=0.0):
+    return 1.0 + bonus if ground_truth in solution_str else 0.0
+```
+
+函数按 veRL 的 `custom_reward_function` 的方式调用，同一个文件两边都能用，veRL 里对应的字段是 `path`、`name`、`reward_kwargs`。需要注意：
+
+- 数据是 parquet，每行要有 `prompt` 和 `reward_model.ground_truth`。`data_source` 和 `extra_info` 可选，没有时分别是 `None` 和空字典。veRL 会往 `extra_info` 里加 `num_turns` 等字段，KTRL 不加。
+- 返回一个数，或带 `score` 的字典。字典的其他内容写入 `rewards.json` 的 `info`，要能转成 JSON。
+- 函数出错、返回 NaN 或无穷大时停止训练，并给出数据行号。
+- 逐条执行，没有超时，不支持 `async` 函数。每轮在新进程里运行，全局变量不会保留到下一轮。
+- `data.overlong_buffer_tokens` 大于 0 时，过长的惩罚仍会加到得分上。`metrics.jsonl` 的 `answer_accuracy` 是得分大于 0 的比例。
+- 训练中途改动这个文件会停止训练。它引用的其他文件不检查，所在目录要写进 `runtime.actor_pythonpath`。
+
 ## 多轮环境训练的 `multiturn` 字段
 
 不写 `environment` 时，使用 SevenTask 的 ALFWorld、ScienceWorld、EnvScaler。每条数据用哪个环境，由数据行的 `extra_info.benchmark_task` 决定。配方里的 `task` 不会切换环境，只用来核对。

@@ -35,7 +35,7 @@ def environment_factory(multiturn):
     """Return a function that starts an episode from a data row."""
     custom = multiturn.get("environment")
     if custom:
-        return partial(load_object(custom), **custom["kwargs"])
+        return partial(load_object(custom["path"], custom["name"], custom["sha256"]), **custom["kwargs"])
     from ktrl.trainer.multiturn.seventask import SevenTaskEnvironment
 
     return partial(SevenTaskEnvironment, **{key: multiturn.get(key) for key in ("bundle", "bridge_python", "shared_tasks_dir")})

@@ -36,7 +36,8 @@ class SynSQLIntegrationTest(unittest.TestCase):
             pq.write_table(pa.Table.from_pylist(rows), path, row_group_size=3)
             lazy = ParquetRows(path, ['prompt', 'data_source', 'reward_model'])
             tokenize = lambda prompt: [int(prompt[0]['content'])]
-            self.assertEqual(select_prompts(lazy, tokenize, 16, 42, 8), select_prompts(rows, tokenize, 16, 42, 8))
+            selected = select_prompts(lazy, tokenize, 16, 42, 8, 'sql_execution')
+            self.assertEqual(selected, select_prompts(rows, tokenize, 16, 42, 8, 'sql_execution'))
             self.assertLessEqual(len(lazy.cache), 2)
             with self.assertRaises(IndexError):
                 lazy[len(rows)]

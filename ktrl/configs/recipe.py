@@ -132,14 +132,23 @@ def plan_inputs(config, recipe_dir):
             'overlong_buffer_tokens':integer(config.get('overlong_buffer_tokens',0),'data.overlong_buffer_tokens',0,response)}
 
 
+REWARD_FIELDS = {
+    "auto": (),
+    "sql_execution": ("database_root", "timeout_seconds", "max_rows", "max_result_bytes", "float_abs_tol", "float_rel_tol"),
+    "custom": ("path", "function", "kwargs"),
+}
+
+
 def plan_reward(config, recipe_dir):
-    fields(config, "reward", ("name", "database_root", "timeout_seconds", "max_rows",
-                              "max_result_bytes", "float_abs_tol", "float_rel_tol"))
-    name = require(config.get("name", "auto"), "reward.name", ("auto", "sql_execution"))
+    fields(config, "reward", ("name", *(key for keys in REWARD_FIELDS.values() for key in keys)))
+    name = require(config.get("name", "auto"), "reward.name", tuple(REWARD_FIELDS))
+    unused = set(config) - {"name", *REWARD_FIELDS[name]}
+    if unused:
+        raise ValueError(f"reward.name={name} does not use {', '.join(sorted(unused))}")
     if name == "auto":
-        if set(config) - {"name"}:
-            raise ValueError("SQL reward options require reward.name=sql_execution")
         return {"name": name}
+    if name == "custom":
+        return {"name": name, **plan_extension(config, "reward", recipe_dir, "function")}
     root = path_from(config.get("database_root"), "reward.database_root", recipe_dir)
     if not root.is_dir():
         raise ValueError(f"reward.database_root: missing directory {root}")
@@ -242,18 +251,17 @@ def load_rollout_config(config_path):
 SEVENTASK_FIELDS = ("task", "split", "start_index", "shared_tasks_dir", "bundle", "bridge_python")
 
 
-def plan_extension(raw, label, recipe_dir):
+def plan_extension(cfg, label, recipe_dir, name_field="name"):
     """A class or function in a Python file outside ktrl. The hash lets a run notice that the file changed."""
-    cfg = fields(raw, label, ("path", "name", "kwargs"))
     path = path_from(cfg.get("path"), f"{label}.path", recipe_dir)
     if not path.is_file():
         raise ValueError(f"{label}.path: missing file {path}")
-    name, kwargs = cfg.get("name"), cfg.get("kwargs")
+    name, kwargs = cfg.get(name_field), cfg.get("kwargs")
     if not isinstance(name, str) or not name.isidentifier():
-        raise ValueError(f"{label}.name must be the name of a class or function in {path}")
+        raise ValueError(f"{label}.{name_field} must be the name of a class or function in {path}")
     if kwargs is not None and (not isinstance(kwargs, dict) or not all(isinstance(key, str) for key in kwargs)):
         raise ValueError(f"{label}.kwargs must be a mapping with text keys")
-    return {"path": str(path), "name": name, "kwargs": kwargs or {}, "sha256": digest(path)}
+    return {"path": str(path), name_field: name, "kwargs": kwargs or {}, "sha256": digest(path)}
 
 
 def _plan_multiturn(raw, recipe_dir):
@@ -284,7 +292,8 @@ def _plan_multiturn(raw, recipe_dir):
         return {"enabled": False}
     environment = None
     if cfg.get("environment") is not None:
-        environment = plan_extension(cfg["environment"], "multiturn.environment", recipe_dir)
+        label = "multiturn.environment"
+        environment = plan_extension(fields(cfg["environment"], label, ("path", "name", "kwargs")), label, recipe_dir)
         unused = [key for key in SEVENTASK_FIELDS if cfg.get(key) is not None]
         if unused:
             raise ValueError(f"multiturn.environment replaces the SevenTask environments, which use {', '.join(unused)}. "
@@ -521,6 +530,8 @@ def load_plan(config_path, *, steps=None, profiling=None):
             raise ValueError(f"missing KT backend source: {REPO / backend['native_source']}")
     ref = optional_role(group.get("ref", {}), "actor_rollout_ref.ref")
     critic = optional_role(cfg.get("critic", {}), "critic")
+    if multiturn["enabled"] and cfg.get("reward") is not None:
+        raise ValueError("reward does not apply to multi-turn training, where the environment gives the reward")
     trainer = fields(cfg.get("trainer", {}), "trainer", (
         "steps", "gradient_accumulation_steps", "optimizer_schedule_steps", "save_freq",
         "keep_full_checkpoints", "export_final_hf", "resume_audit",

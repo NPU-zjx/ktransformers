@@ -12,7 +12,7 @@ import yaml
 from ktrl.configs.recipe import load_plan
 from ktrl.trainer.algorithm.grpo import outcome_advantages, sampling_temperature
 from ktrl.trainer.online_batch import prepare, score
-from ktrl.trainer.online_native import generate
+from ktrl.trainer.online_native import Controller, generate
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -70,6 +70,25 @@ class ResolvedPlanTest(unittest.TestCase):
         for section, key, value in cases:
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
                 self.plan(**{section: {key: value}})
+
+    def test_data_preparation_receives_the_reward(self):
+        (self.folder / "rewards.py").touch()
+        self.config["reward"] = dict(name="custom", path="rewards.py", function="score", kwargs=dict(bonus=1))
+        plan = self.plan()
+        run = SimpleNamespace(plan=plan, out=self.folder, multiturn=False, steps=1, inputs=plan["inputs"], runtime=None, omp_threads=None)
+        (self.folder / "prompts.json").write_text("[]")
+        with patch("ktrl.trainer.online_native.run_worker") as worker:
+            Controller.prepare_prompts(run)
+        arguments = worker.call_args.args[2]
+        self.assertEqual(json.loads(arguments[arguments.index("--reward") + 1]), plan["reward"])
+        self.assertEqual(plan["reward"]["path"], str(self.folder / "rewards.py"))
+
+    def test_multiturn_recipe_with_a_reward(self):
+        self.config["multiturn"] = dict(enabled=True, task="ALFWorld")
+        self.assertEqual(self.plan()["reward"], dict(name="auto"))
+        self.config["reward"] = dict(name="auto")
+        with self.assertRaisesRegex(ValueError, "the environment gives the reward"):
+            self.plan()
 
 
 class WiringTest(unittest.TestCase):
