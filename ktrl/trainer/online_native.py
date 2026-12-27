@@ -529,12 +529,14 @@ def run(config, out, *, steps=2, final_model_only=False, resident_actor=False, r
     import fcntl
     out, config = out.resolve(), config.resolve()
     plan = load_plan(config, steps=steps, profiling="light")
-    if is_multiturn(plan):
-        from ktrl.trainer.multiturn.observer import (
-            emit_observer_config,
-            require_formal_observer_level,
-            resolve_profiles_dir,
-        )
+    from ktrl.trainer.multiturn.observer import (
+        emit_observer_config,
+        observer_requested,
+        require_formal_observer_level,
+        resolve_profiles_dir,
+    )
+    observed = is_multiturn(plan) and observer_requested(plan["multiturn"])
+    if observed:
         require_formal_observer_level()
     resume = load_resume(resume_from, plan) if resume_from else None
     check_request(plan, config, steps=steps, resident_actor=resident_actor, resume=resume)
@@ -547,7 +549,7 @@ def run(config, out, *, steps=2, final_model_only=False, resident_actor=False, r
         if resident_actor and shutil.disk_usage(out).free < plan["runtime"]["export_min_free_gib"] * 1024**3:
             raise RuntimeError("Insufficient free space for the first model export")
         save(out / "resolved-plan.json", plan)
-        if is_multiturn(plan):
+        if observed:
             os.environ.setdefault("GPU_PROFILE_OUT", str(out))
             emit_observer_config(resolve_profiles_dir(out), role="driver",
                                  client_semaphore_cap=int(plan["multiturn"]["client_semaphore_cap"]))

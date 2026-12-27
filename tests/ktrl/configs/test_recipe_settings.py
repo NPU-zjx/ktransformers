@@ -90,6 +90,22 @@ class ResolvedPlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "the environment gives the reward"):
             self.plan()
 
+    def test_client_semaphore_cap_covers_the_running_requests(self):
+        """The default is 32, and the service runs one request per episode unless max_running_requests says otherwise."""
+        self.config["data"].update(prompts_per_step=8, responses_per_prompt=5)
+        self.config["trainer"].pop("gradient_accumulation_steps", None)
+        for multiturn, rollout, accepted in (({}, {}, False), (dict(client_semaphore_cap=40), {}, True), ({}, dict(max_running_requests=32), True),
+                                             (dict(client_semaphore_cap=40), dict(max_running_requests=41), False)):
+            self.config["multiturn"] = dict(enabled=True, task="ALFWorld", **multiturn)
+            with self.subTest(multiturn=multiturn, rollout=rollout):
+                if accepted:
+                    self.assertEqual(self.plan(rollout=rollout)["multiturn"]["client_semaphore_cap"], multiturn.get("client_semaphore_cap", 32))
+                else:
+                    with self.assertRaisesRegex(ValueError, "client_semaphore_cap=.* must not be below rollout.max_running_requests=4"):
+                        self.plan(rollout=rollout)
+        self.config["multiturn"] = dict(enabled=False)
+        self.plan()
+
 
 class WiringTest(unittest.TestCase):
     """The controller loop and Actor entries need GPUs to run, so inspect their source instead."""

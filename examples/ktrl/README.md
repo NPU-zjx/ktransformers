@@ -85,10 +85,11 @@ def compute_score(data_source, solution_str, ground_truth, extra_info=None, bonu
 | `start_index` | SevenTask，可选。数据文件第一行在原任务池中的序号，与数据的 `extra_info.index` 核对。不会跳过数据 |
 | `split` | SevenTask，可选的说明文字，不影响运行。数据实际的 split 记录在 `prompt-provenance.json` |
 | `shared_tasks_dir`、`bundle`、`bridge_python` | SevenTask：环境代码、环境数据和启动环境用的解释器 |
-| `client_semaphore_cap` | 同时进行的生成请求上限，不能小于 `max_running_requests` |
-| `observer_level` | 目前只支持 `formal` |
+| `client_semaphore_cap` | 同时进行的生成请求上限，默认 32，最大 1024。小于 `max_running_requests` 会报错，后者默认等于每步的局数 |
+| `observer_level` | 只能是 `formal`，可以不写 |
 | `disable_kt_phase_profile` | 目前只能是 `true`，多轮不记录 KT 分阶段耗时 |
-| `formal_observer_dir`、`trace_dir`、`verify_param_change` | 可选的显存记录、逐回合记录和参数变化检查 |
+| `formal_observer_dir` | 可选，SevenTask 的显存记录工具所在目录。写了它，就要设置环境变量 `SEVENTASK_OBSERVER_LEVEL=formal` |
+| `trace_dir`、`verify_param_change` | 可选的逐回合记录和参数变化检查 |
 
 `rollout.enable_thinking: false` 时，模型直接输出的内容就是动作。为 `true` 时，动作取 `</think>` 之后的内容，没有写完思考的回合不执行动作。
 
@@ -114,7 +115,7 @@ multiturn:
 每局新建一个对象，要提供的成员见 [environment.py](../../ktrl/trainer/multiturn/environment.py)。需要注意：
 
 - `step(action)` 每次往 `messages` 末尾追加一条 assistant 消息和至少一条回复，不能改前面的内容。`action` 为 `None` 表示思考没有写完。
-- 不同的局在不同线程里同时运行。占用 CPU 多的环境请放到单独的进程。
+- 不同的局在不同线程里同时运行，环境最多用 32 个线程（CPU 少于 28 核时是核数加 4），和生成请求分开。占用 CPU 多的环境请放到单独的进程。
 - 一局中途出错时，记为 `exception`，按当时的 `reward()` 计分。一轮里所有局都出错就停止训练。
 - 环境文件的 SHA256 写入 `resolved-plan.json`，训练中途改动这个文件会停止训练。它引用的其他文件不检查，同目录的模块也不会自动加入搜索路径，需要时设置 `PYTHONPATH`。
 

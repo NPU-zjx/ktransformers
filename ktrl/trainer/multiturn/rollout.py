@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter, defaultdict
+from concurrent.futures import Executor, ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -73,7 +74,7 @@ class MultiturnAgent:
         tokenizer: Any,
         client: Any,
         make_environment: Callable[[dict[str, Any]], Environment],
-        semaphore: asyncio.Semaphore,
+        request_threads: Executor,
         prompt_length: int,
         response_length: int,
         sampling_params: dict[str, Any],
@@ -84,7 +85,7 @@ class MultiturnAgent:
         self.tokenizer = tokenizer
         self.client = client
         self.make_environment = make_environment
-        self.semaphore = semaphore
+        self.request_threads = request_threads
         self.prompt_length = int(prompt_length)
         self.response_length = int(response_length)
         self.sampling_params = dict(sampling_params)
@@ -105,6 +106,11 @@ class MultiturnAgent:
         if self.enable_thinking or self.open_think_id in generated:
             return None
         return generated  # With thinking off, the chat template puts an empty, closed thought in the prompt.
+
+    def _request(self, payload: dict[str, Any]) -> tuple[dict[str, Any], float]:
+        t0 = time.monotonic()
+        result = self.client.call("/generate", payload, timeout=18000)
+        return result, time.monotonic() - t0
 
     async def _generate_turn(
         self,
@@ -127,10 +133,7 @@ class MultiturnAgent:
                 ignore_eos=False,
             ),
         )
-        async with self.semaphore:
-            t0 = time.monotonic()
-            result = await asyncio.to_thread(self.client.call, "/generate", payload, timeout=18000)
-            elapsed = time.monotonic() - t0
+        result, elapsed = await asyncio.get_running_loop().run_in_executor(self.request_threads, self._request, payload)
         if not self.calculate_log_probs:
             ids = result["output_ids"]
             if not ids or any(type(t) is not int or t < 0 for t in ids):
@@ -338,10 +341,6 @@ def run_multiturn_rollout_and_score(
     inputs = plan["inputs"]
     rollout_cfg = plan["rollout"]
     answers = int(inputs["responses_per_prompt"])
-    cap = int(mt["client_semaphore_cap"])
-    concurrency = int(rollout_cfg["server_args"].get("max_running_requests", inputs["responses_per_update"]))
-    if cap < concurrency:
-        raise ValueError(f"client_semaphore_cap={cap} must be >= max_running_requests={concurrency}")
 
     sampling_params = dict(
         temperature=float(rollout_cfg.get("temperature", 1.0)),
@@ -349,13 +348,12 @@ def run_multiturn_rollout_and_score(
         top_k=int(rollout_cfg.get("top_k", -1)),
     )
 
-    async def _driver() -> list[dict[str, Any]]:
-        sem = asyncio.Semaphore(cap)
+    async def _driver(request_threads: Executor) -> list[dict[str, Any]]:
         agent = MultiturnAgent(
             tokenizer=tokenizer,
             client=client,
             make_environment=environment_factory(mt),
-            semaphore=sem,
+            request_threads=request_threads,
             prompt_length=inputs["max_prompt_tokens"],
             response_length=inputs["max_response_tokens"],
             sampling_params=sampling_params,
@@ -381,7 +379,9 @@ def run_multiturn_rollout_and_score(
         return await asyncio.gather(*coros)
 
     t_rollout0 = time.monotonic()
-    episodes = asyncio.run(_driver())
+    # Requests wait in threads of their own: asyncio's default pool has at most 32, which the environments use.
+    with ThreadPoolExecutor(max_workers=int(mt["client_semaphore_cap"]), thread_name_prefix="ktrl-generate") as request_threads:
+        episodes = asyncio.run(_driver(request_threads))
     rollout_wall_s = time.monotonic() - t_rollout0
 
     # Save per-episode rollout summary artifacts.

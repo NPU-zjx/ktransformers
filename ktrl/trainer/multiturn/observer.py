@@ -22,12 +22,18 @@ ALLOCATOR_OBSERVER_EXPECTED_SHA256 = "1d29c759d9cc701c3f2376ebfdb5fab128273bb303
 _EMIT_LOCK = threading.Lock()
 
 
+def observer_requested(multiturn: dict[str, Any]) -> bool:
+    """A recipe asks for the observer with formal_observer_dir. Setting SEVENTASK_OBSERVER_LEVEL asks for it too."""
+    return bool(multiturn.get("formal_observer_dir") or os.environ.get("SEVENTASK_OBSERVER_LEVEL"))
+
+
 def require_formal_observer_level() -> str:
     """Fail closed unless SEVENTASK_OBSERVER_LEVEL is explicitly 'formal'."""
     level = os.environ.get("SEVENTASK_OBSERVER_LEVEL", "")
     if level != "formal":
         raise RuntimeError(
-            f"SEVENTASK_OBSERVER_LEVEL must be 'formal' for KTRL formal/multiturn runs, got {level!r}"
+            f"The formal observer needs SEVENTASK_OBSERVER_LEVEL=formal, got {level!r}. "
+            "It runs because multiturn.formal_observer_dir or this variable is set"
         )
     if os.environ.get("P4_PROFILE_ALL_UPDATES", "0") != "0":
         raise RuntimeError("P4_PROFILE_ALL_UPDATES must be '0' under formal observer")

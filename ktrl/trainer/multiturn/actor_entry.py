@@ -5,14 +5,13 @@ Actor while adding:
   - response_mask support (generated_assistant_tokens_only) with global token-mean
   - explicit clip_ratio_low / clip_ratio_high (0.2) / clip_ratio_c (3.0)
   - chunked LM-head + TokenLogProbs for 32K sequences (no full logits materialization)
-  - fail-closed formal observer (observer-config + allocator_observer 0.5 s sampler)
+  - optional, fail-closed formal observer (observer-config + allocator_observer 0.5 s sampler)
   - zero-advantage step retention without heavy optimizer sampling or extra forward passes
 """
 
 from __future__ import annotations
 
 import argparse
-import os
 import time
 from pathlib import Path
 
@@ -24,6 +23,7 @@ from ktrl.trainer.algorithm.grpo import sampling_temperature
 from ktrl.trainer.multiturn.chunked_logprob import compute_chunked_response_logprobs
 from ktrl.trainer.multiturn.observer import (
     emit_observer_config,
+    observer_requested,
     require_formal_observer_level,
     resolve_profiles_dir,
     start_actor_allocator_observer,
@@ -210,7 +210,7 @@ def main(
     rank = init_distributed(plan)
 
     allocator_adapter = None
-    if mt.get("enabled", False) or os.environ.get("SEVENTASK_OBSERVER_LEVEL"):
+    if observer_requested(mt):
         require_formal_observer_level()
         profiles_dir = resolve_profiles_dir(folder.parent.parent)
         emit_observer_config(

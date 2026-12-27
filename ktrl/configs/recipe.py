@@ -543,6 +543,11 @@ def load_plan(config_path, *, steps=None, profiling=None):
         raise ValueError("trainer.resume_audit requires the single-turn Actor's update logs")
     num_steps = integer(trainer.get("steps", 1) if steps is None else steps, "trainer.steps")
     inputs = plan_inputs(cfg.get('data', {}),path.parent)
+    if multiturn["enabled"]:
+        cap, running = multiturn["client_semaphore_cap"], sargs.get("max_running_requests", inputs["responses_per_update"])
+        if cap < running:
+            raise ValueError(f"multiturn.client_semaphore_cap={cap} must not be below rollout.max_running_requests={running}, "
+                             "which defaults to the number of episodes per step")
     mini_prompts = actor["ppo_mini_batch_size"] or inputs["prompts_per_step"]
     if inputs["prompts_per_step"] % mini_prompts:
         raise ValueError("prompts_per_step must be divisible by actor.ppo_mini_batch_size")

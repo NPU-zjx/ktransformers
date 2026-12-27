@@ -1,11 +1,14 @@
 """Which generated text reaches the environment, and whether the recipe describes the data that is used."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
 import sys
 from tempfile import TemporaryDirectory
+import threading
+import time
 import types
 import unittest
 from unittest.mock import patch
@@ -92,10 +95,11 @@ class EpisodeTest(unittest.TestCase):
         def start(row):
             played.append(environment(row, **options))
             return played[-1]
-        agent = MultiturnAgent(tokenizer=tokenizer, client=service, make_environment=start, semaphore=asyncio.Semaphore(1),
-                               prompt_length=500, response_length=2000, sampling_params={}, enable_thinking=thinking)
-        result = asyncio.run(agent.run_episode(uid="u", group="g", raw_prompt=PROMPT, policy_version="v0", base_seed=1,
-                                               extra_info=extra_info or {}))
+        with ThreadPoolExecutor(1) as threads:
+            agent = MultiturnAgent(tokenizer=tokenizer, client=service, make_environment=start, request_threads=threads,
+                                   prompt_length=500, response_length=2000, sampling_params={}, enable_thinking=thinking)
+            result = asyncio.run(agent.run_episode(uid="u", group="g", raw_prompt=PROMPT, policy_version="v0", base_seed=1,
+                                                   extra_info=extra_info or {}))
         self.assertEqual(result["action_turns"] * len(tokenizer.encode(text)), sum(result["response_mask"]))
         for prompt in service.prompts:
             self.assertEqual(prompt.endswith("<think>\n\n</think>\n\n"), not thinking)
@@ -198,11 +202,11 @@ class CustomEnvironmentTest(unittest.TestCase):
     def plan(self, **environment):
         return _plan_multiturn(dict(enabled=True, environment={**dict(path="guess_number.py", name="GuessNumber"), **environment}), EXAMPLES)
 
-    def round(self, multiturn, answer):
+    def round(self, multiturn, answer, answers=2):
         tokenizer = Tokenizer()
-        plan = dict(multiturn=multiturn, rollout=dict(server_args={}), rollout_correction={},
+        plan = dict(multiturn=multiturn, rollout={}, rollout_correction={},
                     algorithm_params=dict(norm_adv_by_std_in_grpo=True),
-                    inputs=dict(responses_per_prompt=2, responses_per_update=4, max_prompt_tokens=500, max_response_tokens=2000, seed=1))
+                    inputs=dict(responses_per_prompt=answers, max_prompt_tokens=500, max_response_tokens=2000, seed=1))
         questions = [dict(group=f"g{n}", dataset_row=i, extra_info=dict(target=n),
                           raw_prompt=[dict(role="user", content=f"Guess {n}.")]) for i, n in enumerate((50, 75))]
         audit = run_multiturn_rollout_and_score(client=Service(tokenizer, answer), out=self.out, questions=questions,
@@ -217,6 +221,36 @@ class CustomEnvironmentTest(unittest.TestCase):
         audit, rewards = self.round(self.plan(), self.bisect)
         self.assertEqual([(r["reward"], r["action_turns"]) for r in rewards], [(1.0, 1), (1.0, 2)] * 2)
         self.assertEqual((audit["score_histogram"], audit["stop_reason_histogram"]), ({"1.0": 4}, {"env_done": 4}))
+
+    def test_requests_at_once(self):
+        """client_semaphore_cap requests run at once, beyond the 32 threads that Python provides, and never more.
+
+        One environment is busy until then, so requests and environments may not share threads.
+        """
+        for cap, answers in ((40, 25), (3, 4)):
+            lock, full, running, first, started = threading.Lock(), threading.Event(), [0, 0], iter([True]), []
+
+            def start(row):
+                if next(first, False):
+                    started.append(full.wait(10))
+                return Environment(row)
+
+            def answer(prompt):
+                with lock:
+                    running[:] = running[0] + 1, max(running[1], running[0] + 1)
+                    if running[0] == cap:
+                        full.set()
+                full.wait(5)
+                time.sleep(0.02)  # Lets a request above the cap arrive.
+                with lock:
+                    running[0] -= 1
+                return THOUGHT + "look<|im_end|>"
+            with self.subTest(cap), TemporaryDirectory() as folder, \
+                    patch("ktrl.trainer.multiturn.rollout.environment_factory", return_value=start):
+                self.out = Path(folder)
+                audit, _ = self.round({**self.plan(), "client_semaphore_cap": cap}, answer, answers)
+                self.assertEqual((running, started), ([0, cap], [True]))
+                self.assertEqual(audit["stop_reason_histogram"], {"env_done": 2 * answers})
 
     def test_kwargs(self):
         _, rewards = self.round(self.plan(kwargs=dict(turns=1)), self.bisect)
