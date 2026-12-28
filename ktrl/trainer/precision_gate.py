@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
-REQUIRED={'gradient','fixed_update','restore','publication','scale','clip','master','seed','accumulation'}
+REQUIRED={'gradient','fixed_update','restore','publication','scale','clip','master','accumulation'}
 
 
 def digest(path):

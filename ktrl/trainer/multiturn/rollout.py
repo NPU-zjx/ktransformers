@@ -119,7 +119,6 @@ class MultiturnAgent:
         turn_index: int,
         prompt_ids: list[int],
         max_new_tokens: int,
-        sampling_seed: int,
     ) -> tuple[list[int], list[float] | None, float]:
         payload = dict(
             rid=f"{session}-t{turn_index:03d}-{uuid4().hex[:8]}",
@@ -129,7 +128,6 @@ class MultiturnAgent:
             sampling_params=dict(
                 self.sampling_params,
                 max_new_tokens=int(max_new_tokens),
-                sampling_seed=int(sampling_seed),
                 ignore_eos=False,
             ),
         )
@@ -150,7 +148,6 @@ class MultiturnAgent:
         raw_prompt: list[dict[str, Any]],
         extra_info: dict[str, Any],
         policy_version: str,
-        base_seed: int,
     ) -> dict[str, Any]:
         policy_step = parse_policy_version_int(policy_version)
 
@@ -184,13 +181,11 @@ class MultiturnAgent:
                 turn_idx = 0
                 while len(mask) < cap:
                     budget = min(limit, cap - len(mask))
-                    turn_seed = int(base_seed) + turn_idx * 9973
                     gen_ids, gen_logp, dt_llm = await self._generate_turn(
                         session=session,
                         turn_index=turn_idx,
                         prompt_ids=ids,
                         max_new_tokens=budget,
-                        sampling_seed=turn_seed,
                     )
                     llm_s += dt_llm
                     turn_idx += 1
@@ -365,7 +360,6 @@ def run_multiturn_rollout_and_score(
         for wave in range(answers):
             for index, q in enumerate(questions):
                 uid = f"m4-w{wave}-q{index:02d}"
-                base_seed = int(inputs["seed"]) + int(q["dataset_row"]) * answers * 1009 + wave * 101
                 coros.append(
                     agent.run_episode(
                         uid=uid,
@@ -373,7 +367,6 @@ def run_multiturn_rollout_and_score(
                         raw_prompt=q["raw_prompt"],
                         extra_info=q["extra_info"],
                         policy_version=policy_version,
-                        base_seed=base_seed,
                     )
                 )
         return await asyncio.gather(*coros)

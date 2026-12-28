@@ -98,7 +98,7 @@ class EpisodeTest(unittest.TestCase):
         with ThreadPoolExecutor(1) as threads:
             agent = MultiturnAgent(tokenizer=tokenizer, client=service, make_environment=start, request_threads=threads,
                                    prompt_length=500, response_length=2000, sampling_params={}, enable_thinking=thinking)
-            result = asyncio.run(agent.run_episode(uid="u", group="g", raw_prompt=PROMPT, policy_version="v0", base_seed=1,
+            result = asyncio.run(agent.run_episode(uid="u", group="g", raw_prompt=PROMPT, policy_version="v0",
                                                    extra_info=extra_info or {}))
         self.assertEqual(result["action_turns"] * len(tokenizer.encode(text)), sum(result["response_mask"]))
         for prompt in service.prompts:

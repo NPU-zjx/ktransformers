@@ -31,7 +31,6 @@ KTRL 在 KT 原生推理和微调能力上实现同步在线 GRPO。`ktrl run` �
 | `resume.py` | 断点续训前的核对 |
 | `precision_gate.py` | 可选门槛：核对源码、配方和验收证据没有变 |
 | `metrics.py` | 汇总每轮的奖励、loss 和训推差异 |
-| `phase_completion.py` | 等各卡的计时文件写完 |
 | `service_ports.py` | 给生成服务选端口 |
 
 ### `trainer/controller/`：主控制器用到的工具
@@ -123,14 +122,12 @@ KTRL 在 KT 原生推理和微调能力上实现同步在线 GRPO。`ktrl run` �
 |---|---|
 | `config.py` | 解析生成服务的选项 |
 | `smoke.py` | 请求生成服务的客户端，以及 `ktrl rollout` 的单次生成检查 |
-| `request_seeds.py` | 让每个请求使用自己的随机种子 |
 
 ### `workers/rollout/sglang/publication_worker/`：注入生成服务进程
 
 | 文件 | 作用 |
 |---|---|
 | `sitecustomize.py` | 生成服务启动时由 Python 自动加载，装上权重发布等钩子 |
-| `phase_hooks.py` | 可选：记录生成服务每个批次的耗时和显存 |
 
 ### `weights/`：把新权重发布给生成服务
 
@@ -168,7 +165,6 @@ KTRL 在 KT 原生推理和微调能力上实现同步在线 GRPO。`ktrl run` �
 |---|---|
 | `layer_check.py` | 单层专家反向的数值检查 |
 | `verify_actor_residency.py` | 训练状态移出再移回后是否一致 |
-| `seed_check.py` | 请求的随机种子是否不受批次和顺序影响 |
 | `publication_check.py` | 真实服务上的权重发布和故障恢复 |
 | `fixed_batch.py` | 冻结回放输入，核对记录的优势 |
 
@@ -330,7 +326,7 @@ actor_rollout_ref:
 
 2026-11-09，`rl-resident-a04` 控制器退出 0，两轮在线优化器更新为 `[1, 2]`。第二轮生成用 `v1`，八个 Actor rank 与优化器对象跨轮保持一致，第二轮反向前 204 个参数和优化器状态抽样位置逐值一致。最终用 `v2` 生成 32 token，八个 rollout rank 均有实际 CUDA Graph 回放。两轮端到端约 73 分 32 秒。
 
-上述两轮是 KTRL1.0.1 的历史验收。新运行的 `accepted.json` 记录实际优化器更新数，`data-cursor.json` 记录消耗批数，`prompt-provenance.json` 记录数据哈希和原始行号顺序。每轮另保留阶段耗时、Actor 跨轮检查、发布证明、回放及显存采样。
+上述两轮是 KTRL1.0.1 的历史验收。新运行的 `accepted.json` 记录实际优化器更新数，`data-cursor.json` 记录消耗批数，`prompt-provenance.json` 记录数据哈希和原始行号顺序。每轮另保留阶段耗时、Actor 跨轮检查、发布证明及显存采样。生成速度、缓存命中和是否用了 CUDA Graph 看 SGLang 自己写的 `service/server.log`。
 
 训推偏差默认只记录。单轮与多轮均使用生成 token 汇总绝对 logp 差和选中 token 的概率差，排除环境反馈。详见[实现](trainer/algorithm/rollout_correction.py)和[配置](../examples/ktrl/README.md)。默认由 Actor 重算 old logp。开启旁路后，直接使用 rollout 概率作 PPO 分母，跳过冻结阶段的额外 Actor 前向。此时没有独立的两端概率，差异指标不可用。单轮更新后诊断也以 rollout 为参考。使用 Actor 重算时可选择 token 或 sequence 重要性权重及拒绝规则，均需单独评估训练效果。运行 `python3 -B -m ktrl.trainer.metrics "$RUN_DIR"` 可汇总已完成批次的指标。[离线回归](../tests/ktrl/README.md)
 

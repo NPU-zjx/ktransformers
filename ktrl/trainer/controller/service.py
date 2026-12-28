@@ -179,10 +179,15 @@ def drain_rollout(client,folder,label):
 
 
 @profiled('control_probe')
-def control_probe(client,folder,prompt,version,seed=42):
-    save(folder/'capture-next-prefill.json',dict(filename=f'{version}-control-logits.pt'))
-    result=client.generate(dict(input_ids=prompt,sampling_params=dict(temperature=0,max_new_tokens=2,ignore_eos=True,sampling_seed=seed)))
-    assert not (folder/'capture-next-prefill.json').exists()
-    assert (folder/f'{version}-control-logits.pt').is_file()
+def control_probe(client,folder,prompt,version):
+    """Answer one fixed prompt and keep the log probs, so that two policies can be compared. save() refuses NaN."""
+    result=client.generate(dict(input_ids=prompt,return_logprob=True,top_logprobs_num=20,
+        sampling_params=dict(temperature=0,max_new_tokens=2,ignore_eos=True)))
     save(folder/f'{version}-control-response.json',result)
     drain_rollout(client,folder,version+'-control')
+
+
+def control_logprobs(folder,version):
+    """Token ID to log prob, for the 20 likeliest first tokens of a control probe."""
+    result=json.loads((folder/f'{version}-control-response.json').read_text())
+    return {token:value for value,token,*_ in result['meta_info']['output_top_logprobs'][0]}

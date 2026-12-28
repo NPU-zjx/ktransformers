@@ -1,4 +1,4 @@
-"""Submit one native KT-SGLang generation from KTRL and audit its decode replay."""
+"""Client of the KT-SGLang service, and one checked generation for `ktrl rollout`."""
 
 import json
 from pathlib import Path
@@ -72,38 +72,9 @@ def validate_response(payload, response, *, minimum_tokens=2):
     return ids
 
 
-def verify_replays(folder, tp_size, input_count, output_count):
-    ranks = {}
-    batch_sequence = None
-    for path in sorted(folder.glob("phase-*.json")):
-        trace = json.loads(path.read_text())
-        rank = trace["rank"]
-        rows = sorted(trace["rows"], key=lambda r: r["index"])
-        seq = [(r["phase"], r["tokens"]) for r in rows]
-        prefill = [r for r in rows if r["phase"] == "EXTEND"]
-        decode = [r for r in rows if r["phase"] == "DECODE"]
-        if rank in ranks or len(rows) != len(prefill) + len(decode) or (batch_sequence is not None and seq != batch_sequence):
-            raise ValueError(f"Duplicate window or inconsistent batch sequence in {path.name}")
-        batch_sequence = seq
-        if sum(r["tokens"] for r in prefill) != input_count or not output_count - 1 <= len(decode) <= output_count:
-            raise ValueError(f"Missing prefill/decode coverage in {path.name}")
-        for row in decode:
-            if row["tokens"] != 1 or row["graph_replayed"] is not True or row["stream_ms"] <= 0:
-                raise ValueError(f"Missing single-request Graph replay in {path.name}")
-        if trace["replays"] < len(decode):
-            raise ValueError(f"Replay count is inconsistent in {path.name}")
-        ranks[rank] = {"rank": rank, "pid": trace["pid"], "gpu_uuid": trace["uuid"], "file": path.name,
-                       "prefill_batches": len(prefill), "decode_batches": len(decode),
-                       "decode_replay_batches": len(decode), "runner_replays": trace["replays"]}
-    if set(ranks) != set(range(tp_size)) or len({r["gpu_uuid"] for r in ranks.values()}) != tp_size:
-        raise ValueError("Missing TP rank or distinct GPU in worker traces")
-    return [ranks[i] for i in range(tp_size)]
-
-
 def run_one(config_path, output, max_new_tokens, prompt_file):
     from ktrl.configs.recipe import load_plan
     from ktrl.trainer.controller.service import service
-    from ktrl.trainer.phase_completion import wait_phase_traces
 
     config_path = Path(config_path).resolve()
     plan = load_plan(config_path)
@@ -116,37 +87,26 @@ def run_one(config_path, output, max_new_tokens, prompt_file):
         raise ValueError("Prompt and requested output exceed data.context_length")
     out = Path(output).resolve()
     out.mkdir(parents=True, exist_ok=False)
-    phase = out / "phase"
-    phase.mkdir()
     save(out / "resolved-rollout.json", rollout)
     (out / "recipe.yaml").write_bytes(config_path.read_bytes())
     rid = uuid.uuid4().hex
     payload = {"rid": rid, "input_ids": prompt, "stream": False,
                "sampling_params": {"temperature": 0, "max_new_tokens": max_new_tokens, "ignore_eos": False}}
     with service(config_path, out / "service", plan) as (client, _):
-        client.call("/start_profile", {"activities": ["KT_PHASE"], "output_dir": str(phase),
-                                       "record_shapes": False, "with_stack": False})
-        try:
-            # The exclusive output directory and this record protect the single submission.
-            with (out / "request.json").open("x") as log:
-                json.dump(payload, log)
-            start = time.perf_counter()
-            response = client.generate(payload)
-            seconds = time.perf_counter() - start
-            save(out / "response.json", response)
-        finally:
-            client.call("/stop_profile", {})
+        # The exclusive output directory and this record protect the single submission.
+        with (out / "request.json").open("x") as log:
+            json.dump(payload, log)
+        start = time.perf_counter()
+        response = client.generate(payload)
+        seconds = time.perf_counter() - start
+        save(out / "response.json", response)
         ids = validate_response(payload, response)
-        tp = rollout["server_args"]["tp_size"]
-        wait_phase_traces(phase, world_size=tp)
-        ranks = verify_replays(phase, tp, len(prompt), len(ids))
     result = {
         "scope": "one KTRL rollout request", "backend": rollout["backend"],
         "request_id": rid, "prompt_file": str(Path(prompt_file).resolve()),
         "submitted_requests": 1, "input_tokens": len(prompt), "output_tokens": len(ids), "output_ids": ids,
         "text": response["text"], "finish_reason": response["meta_info"]["finish_reason"],
-        "client_request_seconds": seconds, "ranks": ranks,
-        "decode_replay_batches_all_ranks": sum(r["decode_replay_batches"] for r in ranks),
+        "client_request_seconds": seconds,
         "exit": json.loads((out / "service" / "exit.json").read_text()),
     }
     save(out / "rollout-summary.json", result)

@@ -28,12 +28,9 @@ class SmokeSummaryTest(unittest.TestCase):
             plan={'rollout':{'backend':'kt-sglang','server_args':{'tp_size':1}},
                   'inputs':{'context_length':100}}
             with patch('ktrl.configs.recipe.load_plan',return_value=plan), \
-                 patch('ktrl.trainer.controller.service.service',service), \
-                 patch('ktrl.trainer.phase_completion.wait_phase_traces'), \
-                 patch('ktrl.workers.rollout.sglang.smoke.verify_replays',return_value=[{'decode_replay_batches':1}]) as replays:
+                 patch('ktrl.trainer.controller.service.service',service):
                 result=run_one(config,root/'out',2,prompt)
             self.assertEqual(result['input_tokens'],3)
             self.assertEqual(result['output_tokens'],2)
             self.assertEqual(json.loads((root/'out'/'rollout-summary.json').read_text()),result)
             client.generate.assert_called_once()
-            replays.assert_called_once_with(root/'out'/'phase',1,3,2)

@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from ktrl.workers.rollout.sglang.smoke import validate_response, verify_replays, wait_ready
+from ktrl.workers.rollout.sglang.smoke import validate_response, wait_ready
 
 
 class RolloutEvidenceTest(unittest.TestCase):
@@ -21,19 +21,14 @@ class RolloutEvidenceTest(unittest.TestCase):
                 raise RuntimeError("test teardown")
         self.assertEqual([os.environ.get(k) for k in keys], prior)
 
-    def test_publication_worker_resolves_its_own_phase_hooks(self):
+    def test_service_loads_the_publication_worker(self):
         import os
-        from importlib.machinery import PathFinder
         from ktrl.trainer.controller.processes import environment
 
         runtime = dict(cuda_visible_devices=None, library_paths=[], rollout_pythonpath=[])
         with tempfile.TemporaryDirectory() as folder:
             paths = environment(Path(folder), False, runtime)["PYTHONPATH"].split(os.pathsep)
-        worker = Path(paths[0])
-        self.assertTrue((worker / "sitecustomize.py").is_file())
-        hooks = PathFinder.find_spec("phase_hooks", paths)
-        self.assertIsNotNone(hooks)
-        self.assertEqual(Path(hooks.origin), worker / "phase_hooks.py")
+        self.assertTrue((Path(paths[0]) / "sitecustomize.py").is_file())
 
     def test_cold_start_checks_identity_then_opens_control_loop_without_generation(self):
         calls = []
@@ -53,23 +48,6 @@ class RolloutEvidenceTest(unittest.TestCase):
             wait_ready(ColdServer(), lambda: True, expected, Path(folder))
         self.assertEqual(calls, ["/v1/models", "/open_session", "/close_session", "/server_info"])
 
-    def test_graph_eligibility_alone_fails(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "phase-TP0.json"
-            trace = {"rank": 0, "uuid": "gpu0", "pid": 1, "replays": 1, "rows": [
-                {"index": 0, "phase": "EXTEND", "tokens": 3},
-                {"index": 1, "phase": "DECODE", "tokens": 1, "graph_eligible": True,
-                 "graph_replayed": False, "stream_ms": 1.0},
-            ]}
-            path.write_text(json.dumps(trace))
-            with self.assertRaisesRegex(ValueError, "Graph replay"):
-                verify_replays(path.parent, 1, 3, 2)
-            trace["rows"][1]["graph_replayed"] = True
-            path.write_text(json.dumps(trace))
-            self.assertEqual(verify_replays(path.parent, 1, 3, 2)[0]["decode_replay_batches"], 1)
-            with self.assertRaisesRegex(ValueError, "Missing TP rank"):
-                verify_replays(path.parent, 2, 3, 2)
-
     def test_response_must_match_request_and_native_token_count(self):
         payload = {"rid": "r1", "input_ids": [4], "sampling_params": {"max_new_tokens": 2}}
         response = {"output_ids": [5, 6], "meta_info": {
@@ -82,6 +60,38 @@ class RolloutEvidenceTest(unittest.TestCase):
         response["meta_info"].update(id="r1", completion_tokens=1)
         with self.assertRaisesRegex(ValueError, "count"):
             validate_response(payload, response)
+
+
+class ControlProbeTest(unittest.TestCase):
+    """The log probs of one fixed prompt show whether a publication reached the service."""
+
+    def compare(self, before, after):
+        from types import SimpleNamespace
+        from ktrl.trainer.controller.service import control_probe
+        from ktrl.trainer.online_native import Controller
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for version, top in (("v0", before), ("v1", after)):
+                def generate(payload, top=top):
+                    self.assertEqual((payload["return_logprob"], payload["top_logprobs_num"]), (True, 20))
+                    return {"meta_info": {"output_top_logprobs": [top, [[-0.1, 9, None]]]}}
+                client = SimpleNamespace(generate=generate, call=lambda *args, **kwargs: "")
+                control_probe(client, root, [1, 2], version)
+            Controller.compare_control_logprobs(SimpleNamespace(service_dir=root),
+                                                SimpleNamespace(policy="v0", end=1, folder=root))
+            return json.loads((root / "same-input-publication-logprobs.json").read_text())
+
+    def test_new_weights_change_the_answer(self):
+        result = self.compare([[-0.5, 7, None], [-1.0, 8, None]], [[-0.25, 7, None], [-2.0, 9, None]])
+        self.assertEqual((result["compared_tokens"], result["changed_tokens"], result["max_absolute_change"]), (1, 2, 0.25))
+
+    def test_old_or_broken_weights_are_refused(self):
+        old = [[-0.5, 7, None], [-1.0, 8, None]]
+        with self.assertRaisesRegex(RuntimeError, "exactly as"):
+            self.compare(old, old)
+        with self.assertRaisesRegex(ValueError, "nan"):
+            self.compare(old, [[float("nan"), 7, None], [-1.0, 8, None]])
 
 
 class PublicationReceiptTest(unittest.TestCase):

@@ -41,9 +41,7 @@ def environment(out, actor, runtime, *, omp_threads=None):
                  REPO / "third_party/sglang/python"]
         env.update(PYTHONPATH=os.pathsep.join([*(str(path) for path in paths),
                                               *runtime["rollout_pythonpath"], *inherited]),
-            KTRL_PUBLICATION_OUTPUT=str(out),KTRL_ONLINE_PHASES='1',KTRL_SKIP_LOGITS_DUMP='1',
-            KTRL_REQUEST_SEEDS='1',
-            KT_PHASE_HOOKS='1',KT_TORCH_DIAGNOSTIC='0',SGLANG_PROFILE_V2='0')
+            KTRL_PUBLICATION_OUTPUT=str(out))
     return env
 
 

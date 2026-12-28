@@ -1,7 +1,7 @@
 """Hooks that let a KT-SGLang rollout service receive new policy weights from the Actor.
 
 `install()` runs in every service process before SGLang starts. It replaces the entry points
-that load weights and serve requests, so that a request can never see a half-written policy:
+that load weights and run the model, so that a request can never see a half-written policy:
 
     preflight.py    check a publication without changing anything
     publication.py  load it, compare all ranks, then switch to the new policy
@@ -29,21 +29,16 @@ from .state import ServingState
 
 def install():
     from kt_kernel.utils.amx import NativeMoEWrapper
-    from sglang.srt.layers.logits_processor import LogitsProcessor
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.model_executor.cuda_graph_runner import CudaGraphRunner
 
     state = ServingState()
     _hook_model_loading(state, ModelRunner)
     _hook_expert_loading(state, NativeMoEWrapper)
     _hook_forward(state, ModelRunner)
-    _hook_graph_replay(state, CudaGraphRunner)
-    _hook_logits(state, LogitsProcessor)
 
     def update_weights_from_disk(self, model_path, load_format, weight_name_filter=None, recapture_cuda_graph=False):
         state.register_worker()
         state.publication_group()
-        state.flush_replay_counts()
         if load_format == "ktrl_cpu_idle":
             return retire_cpu_experts(state, self, model_path)
         return publish(state, self, model_path, recapture_cuda_graph)
@@ -140,53 +135,3 @@ def _hook_forward(state, ModelRunner):
         return original_forward(self, *args, **kwargs)
 
     ModelRunner.forward = forward
-
-
-def _hook_graph_replay(state, CudaGraphRunner):
-    """Count CUDA graph replays per policy. The controller uses them to see that the graphs are in use."""
-    original_replay = CudaGraphRunner.replay
-
-    def replay(self, *args, **kwargs):
-        result = original_replay(self, *args, **kwargs)
-        counts = state.replay_counts
-        counts[state.policy] = counts.get(state.policy, 0) + 1
-        if counts[state.policy] == 1:
-            state.flush_replay_counts()
-        return result
-
-    CudaGraphRunner.replay = replay
-
-    if os.environ.get("KTRL_ONLINE_PHASES") == "1":
-        import phase_hooks
-        original_phase_end = phase_hooks.end
-
-        def phase_end():
-            result = original_phase_end()
-            state.flush_replay_counts()
-            return result
-
-        phase_hooks.end = phase_end
-
-
-def _hook_logits(state, LogitsProcessor):
-    original_logits = LogitsProcessor.forward
-
-    def forward(self, *args, **kwargs):
-        if state.capturing_graphs:
-            return original_logits(self, *args, **kwargs)
-        if state.blocked:
-            raise RuntimeError("Publication failed or in progress, service requires recovery")
-        result = original_logits(self, *args, **kwargs)
-        metadata = args[3] if len(args) > 3 else kwargs["logits_metadata"]
-        if dist.get_rank() == 0 and metadata.forward_mode.is_extend() and result.next_token_logits is not None:
-            requested = state.root / "capture-next-prefill.json"
-            if requested.exists():
-                name = json.loads(requested.read_text())["filename"]
-                assert Path(name).name == name and name.endswith(".pt")
-                torch.save(result.next_token_logits.detach().float().cpu(), state.root / name)
-                requested.unlink()
-            if not os.environ.get("KTRL_SKIP_LOGITS_DUMP"):
-                torch.save(result.next_token_logits.detach().float().cpu(), state.root / (state.policy + "-logits.pt"))
-        return result
-
-    LogitsProcessor.forward = forward

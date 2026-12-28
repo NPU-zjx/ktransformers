@@ -32,7 +32,6 @@ def verify(root, minimum_rounds=2):
         assert read(folder/"accepted.json")["published_policy"] == f'v{proof["end_step"]}'
         live = read(folder/"rollout-policy-proof.json")
         assert live["version"] == f'v{proof["start_step"]}'
-        assert all(counts.get(live["version"],0)>0 for counts in live["rank_replays"])
         rows = read(folder/"batch/fixed-rows.json")
         counts = Counter()
         ratio_by_step = defaultdict(list)

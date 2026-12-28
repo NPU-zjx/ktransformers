@@ -197,8 +197,6 @@ class SingleTurnTest(unittest.TestCase):
         # Rewards 3, -1, -1, -1 have mean 0 and sample standard deviation 2.
         for normalize, scale in ((True, 2 + 1e-6), (False, 1)):
             with TemporaryDirectory() as temp, \
-                    patch("ktrl.trainer.phase_completion.wait_phase_traces",
-                          return_value=[{"rank": 0, "rows": [{"phase": "DECODE"}]}]), \
                     patch.dict("sys.modules", transformers=SimpleNamespace(AutoTokenizer=auto)), \
                     patch("ktrl.trainer.online_batch.compute_score",
                           side_effect=lambda text, target: {"score": 3 if text == target else -1}):
@@ -206,7 +204,7 @@ class SingleTurnTest(unittest.TestCase):
                 (out / "prompts.json").write_text(json.dumps(questions))
                 (out / "round.json").write_text(json.dumps(dict(
                     inputs, policy_version="v0", norm_adv_by_std_in_grpo=normalize)))
-                generate(Client(), out / "rollout", questions, inputs, "v0", 1, **sampling)
+                generate(Client(), out / "rollout", questions, inputs, "v0", **sampling)
                 score(out, "unused")
                 rows = json.loads((out / "batch/fixed-rows.json").read_text())
             for row, reward in zip(rows, (3, -1, -1, -1)):
@@ -214,6 +212,7 @@ class SingleTurnTest(unittest.TestCase):
         self.assertEqual(len(requests), 8)
         for request in requests:
             self.assertEqual({k: request[k] for k in sampling}, sampling)
+            self.assertNotIn("sampling_seed", request)
 
     def test_unnormalized_advantage_keeps_reward_scale(self):
         self.assertEqual(outcome_advantages(["a"] * 4, [4, 0, 0, 0], 4, normalize_by_std=False), [3, -1, -1, -1])

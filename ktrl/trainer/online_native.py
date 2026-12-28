@@ -23,7 +23,7 @@ from ktrl.trainer.controller.publication import (
     verify_expert_publication,
     wait_publication_receipts,
 )
-from ktrl.trainer.controller.service import control_probe, drain_rollout, service
+from ktrl.trainer.controller.service import control_logprobs, control_probe, drain_rollout, service
 from ktrl.trainer.metrics import batch_metrics
 from ktrl.trainer.online import gpu_snapshot, phase, save
 from ktrl.trainer.precision_gate import digest, source_digest, verify
@@ -32,16 +32,13 @@ from ktrl.weights.identity import build_manifest, sha256
 from ktrl.workers.rollout.sglang.smoke import validate_response
 
 
-def generate(client,folder,questions,inputs,policy,tp_size,*,calculate_log_probs=True,temperature=1.,top_p=1.,top_k=-1):
+def generate(client,folder,questions,inputs,policy,*,calculate_log_probs=True,temperature=1.,top_p=1.,top_k=-1):
     folder.mkdir()
-    target=folder/'phase';target.mkdir()
-    client.call('/start_profile',dict(activities=['KT_PHASE'],output_dir=str(target),record_shapes=False,with_stack=False))
     def one(pair):
         wave,index=pair
         uid=f'm4-w{wave}-q{index:02d}'
         payload=dict(rid=f"{uid}-{uuid.uuid4().hex}",input_ids=questions[index]['prompt'],stream=False,return_logprob=calculate_log_probs,
             sampling_params=dict(temperature=temperature,top_p=top_p,top_k=top_k,max_new_tokens=inputs['max_response_tokens'],
-                sampling_seed=inputs['seed']+questions[index]['dataset_row']*inputs['responses_per_prompt']+wave,
                 ignore_eos=False))
         with (folder/(uid+'-request.json')).open('x') as f:json.dump(payload,f)
         start=time.time_ns()
@@ -51,24 +48,9 @@ def generate(client,folder,questions,inputs,policy,tp_size,*,calculate_log_probs
         save(folder/(uid+'-timing.json'),dict(start_unix_ns=start,end_unix_ns=time.time_ns(),policy_version=policy))
         print(f'{policy} {uid}: {len(result["output_ids"])} tokens',flush=True)
         return len(result['output_ids'])
-    try:
-        answers = inputs["responses_per_prompt"]
-        with ThreadPoolExecutor(max_workers=inputs["responses_per_update"]) as pool:
-            tokens=sum(pool.map(one,[(w,i) for w in range(answers) for i in range(len(questions))]))
-    except BaseException:
-        try:
-            client.call('/stop_profile',{},timeout=120)
-        except Exception as cleanup_error:
-            save(folder/'stop-profile-failed.json',dict(error=str(cleanup_error)))
-        raise
-    else:
-        client.call('/stop_profile',{},timeout=120)
-    from ktrl.trainer.phase_completion import wait_phase_traces
-    traces=wait_phase_traces(target, world_size=tp_size)
-    save(folder/'phase-complete.json',dict(ranks=[t['rank'] for t in traces],
-        decode_counts=[sum(row['phase']=='DECODE' for row in t['rows']) for t in traces],
-        time_unix_ns=time.time_ns()))
-    return tokens
+    answers = inputs["responses_per_prompt"]
+    with ThreadPoolExecutor(max_workers=inputs["responses_per_update"]) as pool:
+        return sum(pool.map(one,[(w,i) for w in range(answers) for i in range(len(questions))]))
 
 
 def read_json(path):
@@ -238,7 +220,7 @@ class Controller:
         save(self.out / "resumed.json", self.resume)
 
     def probe(self, version):
-        control_probe(self.client, self.service_dir, self.prompts[0]["prompt"], version, self.inputs["seed"])
+        control_probe(self.client, self.service_dir, self.prompts[0]["prompt"], version)
 
     # Generate and score
 
@@ -271,12 +253,10 @@ class Controller:
         settings = self.plan["rollout"]
         with phase(current.folder, f"live_rollout_{current.policy}"):
             current.tokens = generate(self.client, current.folder / "rollout", current.questions, self.inputs,
-                                      current.policy, self.rollout_tp,
+                                      current.policy,
                                       calculate_log_probs=settings["calculate_log_probs"],
                                       **{key: settings[key] for key in ("temperature", "top_p", "top_k")})
-        replays = self.graph_replays()
-        assert all(r.get(current.policy, 0) > 0 for r in replays)
-        self.save_policy_proof(current, replays)
+        self.save_policy_proof(current)
 
     def score(self, current):
         folder = current.folder
@@ -296,16 +276,12 @@ class Controller:
                 client=self.client, out=current.folder, questions=current.questions,
                 plan=self.plan, policy_version=current.policy, tokenizer=self.tokenizer)
         current.tokens = int(audit["valid_response_tokens"])
-        self.save_policy_proof(current, self.graph_replays())
+        self.save_policy_proof(current)
         return audit
 
-    def graph_replays(self):
-        return [read_json(self.service_dir / f"replays-rank{rank}.json") for rank in range(self.rollout_tp)]
-
-    def save_policy_proof(self, current, replays):
+    def save_policy_proof(self, current):
         save(current.folder / "rollout-policy-proof.json", dict(
-            version=current.policy, rank_replays=replays,
-            checkpoint=str(self.checkpoint) if self.checkpoint else "base"))
+            version=current.policy, checkpoint=str(self.checkpoint) if self.checkpoint else "base"))
 
     def skip_round(self, current):
         save(current.folder / "skipped.json", dict(reason="all GRPO advantages are zero", policy=current.policy))
@@ -394,7 +370,7 @@ class Controller:
                 self.load_weights(current)
                 if self.use_control_probe:
                     self.probe(f"v{current.end}")
-                    self.compare_control_logits(current)
+                    self.compare_control_logprobs(current)
         except BaseException as exc:
             failures = [read_json(path) for path in self.service_dir.glob("publication-failed-rank*.json")]
             save(folder / "publication-failed.json", dict(
@@ -427,17 +403,16 @@ class Controller:
         layers = read_json(self.checkpoint / "kt_full_experts.index.json")["layers"]
         verify_expert_publication(self.service_dir, current.end, receipts, layers, self.plan)
 
-    def compare_control_logits(self, current):
-        """The same prompt must give finite and different logits under the new weights."""
-        import torch
+    def compare_control_logprobs(self, current):
+        """The same prompt must give different log probs under the new weights."""
         before, after = current.policy, f"v{current.end}"
-        previous = torch.load(self.service_dir / f"{before}-control-logits.pt", weights_only=True)
-        latest = torch.load(self.service_dir / f"{after}-control-logits.pt", weights_only=True)
-        difference = (latest - previous).abs()
-        assert torch.isfinite(latest).all() and difference.max().item() > 0
-        save(current.folder / "same-input-publication-logits.json", dict(
-            before=before, after=after, max_absolute_change=difference.max().item(),
-            mean_absolute_change=difference.mean().item(), changed_elements=int((difference != 0).sum())))
+        previous, latest = (control_logprobs(self.service_dir, version) for version in (before, after))
+        changes = [abs(value - previous[token]) for token, value in latest.items() if token in previous]
+        if latest == previous:
+            raise RuntimeError(f"The service answers with {after} exactly as it did with {before}")
+        save(current.folder / "same-input-publication-logprobs.json", dict(
+            before=before, after=after, compared_tokens=len(changes), max_absolute_change=max(changes, default=None),
+            changed_tokens=sum(change > 0 for change in changes) + len(latest) - len(changes)))
 
     # End of a round and of the run
 
@@ -498,8 +473,7 @@ class Controller:
         tokens = min(self.runtime["final_probe_tokens"], self.inputs["max_response_tokens"])
         save(self.out / f"final-{policy}-generation.json", self.client.generate(dict(
             input_ids=self.prompts[0]["prompt"],
-            sampling_params=dict(temperature=0, max_new_tokens=tokens, sampling_seed=self.inputs["seed"]))))
-        assert all(r.get(policy, 0) > 0 for r in self.graph_replays())
+            sampling_params=dict(temperature=0, max_new_tokens=tokens))))
 
     def accept(self):
         optimizer_steps = self.updates * self.updates_per_round

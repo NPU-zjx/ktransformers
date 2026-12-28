@@ -273,15 +273,11 @@ class Publication:
             else:
                 if fault_matches("graph_recapture_fail", self.rank):
                     raise RuntimeError("Injected CUDA graph capture failure")
-                state.capturing_graphs = True
-                try:
-                    self.runner.init_device_graphs()
-                    torch.cuda.synchronize()
-                    if state.graph_guard is not None:
-                        state.graph_guard.baseline = None
-                        state.graph_guard.observe(self.runner)
-                finally:
-                    state.capturing_graphs = False
+                self.runner.init_device_graphs()
+                torch.cuda.synchronize()
+                if state.graph_guard is not None:
+                    state.graph_guard.baseline = None
+                    state.graph_guard.observe(self.runner)
         self.graph_seconds = time.monotonic() - start
 
     def compare_graphs(self):

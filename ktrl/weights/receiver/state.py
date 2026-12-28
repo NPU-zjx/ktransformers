@@ -61,7 +61,6 @@ class ServingState:
         self.failed = False
         self.updating = False
         self.cpu_retired = False
-        self.capturing_graphs = False
 
         self.native_count = int(os.environ.get("KTRL_NATIVE_GPU_EXPERTS", 0))
         self.graph_guard = GraphGuard() if os.environ.get("KTRL_REUSE_CUDA_GRAPH") == "1" else None
@@ -71,7 +70,6 @@ class ServingState:
         self.expected_nonexpert_names = None  # From the model the service started with.
         self.stream = {"receiver": None, "loaded_layers": set(), "amx_layer_digests": {}}
         self.load_expert = None  # KT's own NativeMoEWrapper.load_weights, set when it is hooked.
-        self.replay_counts = {}
         self.group = None
         self.timeout = resolve_publication_timeout()
 
@@ -119,12 +117,6 @@ class ServingState:
                 "time_unix_ns": time.time_ns(),
             },
         )
-
-    def flush_replay_counts(self):
-        target = self.root / f"replays-rank{dist.get_rank()}.json"
-        temporary = target.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self.replay_counts))
-        temporary.replace(target)
 
     @profiled("serving_parameter_hashes")
     def write_parameter_hashes(self, model, stage):

@@ -43,13 +43,11 @@ class OnlineDatasetTest(unittest.TestCase):
 
         tokenizer = SimpleNamespace(decode=lambda tokens, **kwargs: str(tokens[0]))
         fake_transformers = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: tokenizer))
-        with TemporaryDirectory() as temp, patch("ktrl.trainer.phase_completion.wait_phase_traces",
-                                                 return_value=[{"rank": 0, "rows": [{"phase": "DECODE"}]}]) as traces:
+        with TemporaryDirectory() as temp:
             out = Path(temp)
             (out / "prompts.json").write_text(json.dumps(questions), encoding="utf-8")
             (out / "round.json").write_text(json.dumps(dict(inputs, policy_version="v0")), encoding="utf-8")
-            self.assertEqual(generate(Client(), out / "rollout", questions, inputs, "v0", tp_size=1), 12)
-            traces.assert_called_once_with(out / "rollout" / "phase", world_size=1)
+            self.assertEqual(generate(Client(), out / "rollout", questions, inputs, "v0"), 12)
             with patch.dict("sys.modules", {"transformers": fake_transformers}), patch(
                 "ktrl.trainer.online_batch.compute_score",
                 side_effect=lambda text, target: {"score": 1 if text == target else -1},
