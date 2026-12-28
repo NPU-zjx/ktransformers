@@ -71,6 +71,42 @@ class ResolvedPlanTest(unittest.TestCase):
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
                 self.plan(**{section: {key: value}})
 
+    def test_dual_clip_must_exceed_one(self):
+        for value in (0, 0.5, 1, True, float("inf"), float("nan")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "clip_ratio_c"):
+                self.plan(algorithm=dict(clip_ratio_c=value))
+        self.assertEqual(self.plan()["algorithm_params"]["clip_ratio_c"], 3.0)
+        self.assertEqual(self.plan(algorithm=dict(clip_ratio_c=1.01))["algorithm_params"]["clip_ratio_c"], 1.01)
+
+    def test_schedule_counts_all_updates_and_respects_explicit_budget(self):
+        trainer = self.config["trainer"]
+        trainer.pop("optimizer_schedule_steps")
+        trainer.pop("gradient_accumulation_steps")
+        trainer["steps"] = 4
+        actor = dict(ppo_mini_batch_size=4, ppo_epochs=2)
+        self.assertEqual(self.plan(actor=actor)["optimizer_schedule_steps"], 16)
+        trainer["optimizer_schedule_steps"] = 100
+        self.assertEqual(self.plan(actor=actor)["optimizer_schedule_steps"], 100)
+        with self.assertRaisesRegex(ValueError, "optimizer_schedule_steps"):
+            load_plan(self.folder / "recipe.yaml", steps=26)
+
+    def test_controller_forwards_effective_steps_to_actor(self):
+        self.config["trainer"].pop("optimizer_schedule_steps")
+        self.config["trainer"]["steps"] = 4
+        self.plan()
+        config = self.folder / "recipe.yaml"
+        plan = load_plan(config, steps=600)
+        run = SimpleNamespace(config=config, plan=plan, steps=plan["max_updates"], checkpoint=None,
+                              actor_world=8, resident_actor=False, final_model_only=False, multiturn=False,
+                              runtime=None, service_pgid=1, omp_threads=None)
+        with patch("ktrl.trainer.online_native.run_worker") as worker:
+            Controller.update_actor(run, SimpleNamespace(folder=self.folder, step=1))
+        args = worker.call_args.args[2]
+        self.assertIn("--steps", args)
+        actor = load_plan(config, steps=int(args[args.index("--steps") + 1]))
+        self.assertEqual(actor["optimizer_schedule_steps"], 600)
+        self.assertEqual(actor["optimizer_schedule_steps"], plan["optimizer_schedule_steps"])
+
     def test_data_preparation_receives_the_reward(self):
         (self.folder / "rewards.py").touch()
         self.config["reward"] = dict(name="custom", path="rewards.py", function="score", kwargs=dict(bonus=1))
@@ -128,6 +164,14 @@ class WiringTest(unittest.TestCase):
         return [node for node in ast.walk(tree) if isinstance(node, ast.Call)
                 and (getattr(node.func, "id", None) == name
                      or owner and getattr(node.func, "attr", None) == name)]
+
+    def test_both_actor_entries_use_the_controller_step_override(self):
+        for path in ACTOR_ENTRIES:
+            with self.subTest(path=path):
+                call, = self.calls(path, "load_plan")
+                self.assertIn("steps=steps", ast.unparse(call))
+                self.assertTrue(any(ast.literal_eval(c.args[0]) == "--steps"
+                                    for c in self.calls(path, "add_argument") if isinstance(c.args[0], ast.Constant)))
 
     def test_optimizer_arguments_come_from_the_plan(self):
         for path in ACTOR_ENTRIES:

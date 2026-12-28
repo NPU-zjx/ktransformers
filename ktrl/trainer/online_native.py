@@ -318,7 +318,7 @@ class Controller:
             current.model_only = self.final_model_only and current.step == self.steps
         module = "ktrl.trainer.multiturn.actor_entry" if self.multiturn else "ktrl.workers.engine.fsdp.actor_update"
         args = ["-m", "torch.distributed.run", "--standalone", f"--nproc_per_node={self.actor_world}",
-                "--module", module, "--config", str(self.config),
+                "--module", module, "--config", str(self.config), "--steps", str(self.steps),
                 "--batch-dir", str(folder / "batch"), "--out", str(folder / "actor")]
         if current.from_disk:
             args += ["--restore-from", str(self.checkpoint), "--resume-training"]

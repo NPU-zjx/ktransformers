@@ -563,10 +563,10 @@ class GRPOTrainer(BaseGRPOTrainer):
 
 
 def main(config_path, batch_dir, folder, restore_from=None, resume_training=False,
-         validation=False, save_model_only=False, resident_rounds=None):
+         validation=False, save_model_only=False, resident_rounds=None, steps=None):
     if resume_training and not (restore_from / "kt_optimizer.index.json").is_file():
         raise ValueError(f"Training resume requires a full KT checkpoint: {restore_from}")
-    plan = load_plan(config_path)
+    plan = load_plan(config_path, steps=steps)
     if validation:
         validation_root = folder.parent.parent if resident_rounds else folder.parent
         assert validation_root.name.startswith('validation-fixed-') and not resume_training
@@ -603,6 +603,7 @@ if __name__ == "__main__":
     parser.add_argument("--restore-from",type=Path)
     parser.add_argument("--resume-training",action='store_true')
     parser.add_argument("--save-model-only", action="store_true")
+    parser.add_argument("--steps", type=int, help="Total dataset batches requested by the controller")
     parser.add_argument("--resident-rounds", type=int)
     parser.add_argument('--validation-run',action='store_true',help='Only an isolated validation-fixed-* directory; never an online round')
     opts=parser.parse_args()
@@ -613,4 +614,4 @@ if __name__ == "__main__":
     if opts.resident_rounds and opts.restore_from and not opts.resume_training:
         parser.error("Resident resume requires --resume-training")
     main(opts.config,opts.batch_dir,opts.out,opts.restore_from,opts.resume_training,
-         opts.validation_run,opts.save_model_only,opts.resident_rounds)
+         opts.validation_run,opts.save_model_only,opts.resident_rounds,steps=opts.steps)

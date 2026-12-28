@@ -204,8 +204,9 @@ def main(
     save_model_only: bool = False,
     resident_rounds: int | None = None,
     no_checkpoint_save: bool = False,
+    steps: int | None = None,
 ):
-    plan = load_plan(config_path)
+    plan = load_plan(config_path, steps=steps)
     mt = plan.get("multiturn", {})
     rank = init_distributed(plan)
 
@@ -242,6 +243,7 @@ if __name__ == "__main__":
     parser.add_argument("--restore-from", type=Path)
     parser.add_argument("--resume-training", action="store_true")
     parser.add_argument("--save-model-only", action="store_true")
+    parser.add_argument("--steps", type=int, help="Total dataset batches requested by the controller")
     parser.add_argument("--resident-rounds", type=int)
     parser.add_argument("--no-checkpoint-save", action="store_true")
     opts = parser.parse_args()
@@ -253,5 +255,6 @@ if __name__ == "__main__":
         resume_training=opts.resume_training,
         save_model_only=opts.save_model_only,
         resident_rounds=opts.resident_rounds,
+        steps=opts.steps,
         no_checkpoint_save=opts.no_checkpoint_save,
     )

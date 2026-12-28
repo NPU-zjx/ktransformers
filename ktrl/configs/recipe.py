@@ -389,6 +389,8 @@ def load_plan(config_path, *, steps=None, profiling=None):
     clip_low = _finite_nonneg(algorithm.get("clip_ratio_low", 0.2), "algorithm.clip_ratio_low")
     clip_high = _finite_nonneg(algorithm.get("clip_ratio_high", 0.28), "algorithm.clip_ratio_high")
     clip_c = _finite_nonneg(algorithm.get("clip_ratio_c", 3.0), "algorithm.clip_ratio_c")
+    if clip_c <= 1.0:
+        raise ValueError("algorithm.clip_ratio_c must be greater than 1 for dual-clip PPO")
     norm_adv = algorithm.get("norm_adv_by_std_in_grpo", True)
     kl_in_reward = algorithm.get("kl_in_reward", False)
     kl_loss = algorithm.get("kl_loss", False)
@@ -562,6 +564,7 @@ def load_plan(config_path, *, steps=None, profiling=None):
     actor["minibatch_responses"] = mini_responses
     actor["minibatches_per_epoch"] = inputs["prompts_per_step"] // mini_prompts
     actor["optimizer_steps_per_rollout"] = actor["minibatches_per_epoch"] * actor["ppo_epochs"]
+    required_updates = num_steps * actor["optimizer_steps_per_rollout"]
     profile = fields(cfg.get("profiling", {}), "profiling", ("preset",))
     preset = require(profile.get("preset", "full") if profiling is None else profiling,
                      "profiling.preset", ("light", "full"))
@@ -586,8 +589,9 @@ def load_plan(config_path, *, steps=None, profiling=None):
         "critic": critic,
         "inputs": inputs,
         "gradient_accumulation_steps": gas,
-        "optimizer_schedule_steps": integer(trainer.get('optimizer_schedule_steps',max(418, num_steps * actor['optimizer_steps_per_rollout'])),
-                                            'trainer.optimizer_schedule_steps',num_steps * actor['optimizer_steps_per_rollout']),
+        "optimizer_schedule_steps": integer(
+            trainer.get("optimizer_schedule_steps", required_updates), "trainer.optimizer_schedule_steps", required_updates
+        ),
         "keep_full_checkpoints": integer(trainer.get("keep_full_checkpoints", 1), "trainer.keep_full_checkpoints"),
         "save_freq": integer(trainer.get("save_freq", 0), "trainer.save_freq", 0),
         "export_final_hf": bool(trainer.get("export_final_hf", False)),
