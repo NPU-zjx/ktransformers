@@ -50,8 +50,37 @@ def test_actor_hot_experts_auto_and_fixed(monkeypatch):
             configure_hot_experts(actor)
 
 
+def test_token_window(monkeypatch):
+    import os
+    from unittest.mock import patch
+
+    p = uniform_placement(128, 0)
+    base = {"kt_full_weight_storage": "packed", "world_size": 8, "hot_experts_per_layer": 16}
+    default = plan_actor(base, p)
+    assert plan_actor(dict(base, hot_expert_token_window=0), p) == default
+    plan = plan_actor(dict(base, hot_expert_token_window=10240), p)
+    assert plan == {**default, "hot_expert_token_window": 10240}
+    with pytest.raises(ValueError):
+        plan_actor(dict(base, hot_experts_per_layer=0, hot_expert_token_window=10240), p)
+
+    pytest.importorskip("kt_kernel")
+    from kt_kernel.sft.gpu_offload import token_window
+    from ktrl.workers.engine.fsdp.hot_experts import configure_hot_experts
+    with patch.dict(os.environ, WORLD_SIZE="8", LOCAL_WORLD_SIZE="8"):
+        for key in list(os.environ):
+            if key.startswith(("KT_GPU_EXPERTS", "KT_PACKED_GPU_EXPERTS", "KT_SHM_HUB")):
+                del os.environ[key]
+        assert token_window() == 0
+        configure_hot_experts(plan)
+        assert token_window() == 10240
+        with pytest.raises(ValueError):
+            configure_hot_experts(default)
+
+
 @pytest.mark.parametrize("invalid", [
     {"hot_experts_per_layer": v} for v in (True, -1, 129, "16", None)
+] + [
+    {"hot_expert_token_window": v} for v in (True, -1, "10240", None)
 ] + [
     {"kt_full_weight_storage": "legacy"}, {"world_size": 1}, {"kt_threadpool_count": 2},
     {"activation_recompute": {"cpu_expert": False}},

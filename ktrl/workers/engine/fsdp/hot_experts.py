@@ -18,6 +18,7 @@ def configure_hot_experts(actor):
         raise ValueError("KT_GPU_EXPERTS_LAYERS conflicts with the Actor hot expert budget")
     expected = {
         "KT_SHM_HUB": "1", "KT_GPU_EXPERTS": "1", "KT_PACKED_GPU_EXPERTS": "1",
+        "KT_GPU_EXPERTS_TOKEN_WINDOW": str(actor.get("hot_expert_token_window", 0)),
     }
     # Keep TOPK unset for the upstream cost model. Capacity only sizes the
     # single shared layer of staging buffers, it never forces a GPU route.

@@ -17,6 +17,11 @@ first micro-batch of the optimizer window; legacy GAS > 1 is rejected).
 Packed training instead reuses the selected weight slots for dW and merges
 on rank zero after a rendezvous, including subsequent microbatches.
 
+``KT_GPU_EXPERTS_TOKEN_WINDOW=N`` (default 0, off) bounds GPU memory and token
+traffic for long inputs. Forward then moves the weights of all GPU experts through
+every GPU, which computes only its own rank's rows. Backward keeps the split by
+expert, but reads at most N of all ranks' rows at a time.
+
 Ownership is unchanged: parameters, gradients and optimizer state stay on the
 CPU; GPUs only hold transient weight slots, activations and per-layer dW.
 """
@@ -51,6 +56,14 @@ def _fixed_topk(layer_idx: int) -> int | None:
     return int(v) if v not in (None, "") else None
 
 
+def token_window() -> int:
+    """Rows of all ranks that one backward step may load, 0 for no limit."""
+    size = int(os.environ.get("KT_GPU_EXPERTS_TOKEN_WINDOW") or 0)
+    if size < 0:
+        raise ValueError("KT_GPU_EXPERTS_TOKEN_WINDOW must not be negative")
+    return size
+
+
 class GpuOffload:
     """Per-process GPU expert worker (one per rank / GPU)."""
 
@@ -71,6 +84,7 @@ class GpuOffload:
         self._prev_gpu_experts: dict[int, set[int]] = {}
         self._cpu_active: dict[int, set[int]] = {}
         self.stats: list[dict] = []
+        self._own_out: torch.Tensor | None = None  # forward_own_rows() result, taken by combine_rows()
 
     # ------------------------------------------------------------ shm views
     def _tensor(self, name: str, shape=None, dtype=None) -> torch.Tensor:
@@ -196,16 +210,20 @@ class GpuOffload:
     # ----------------------------------------------------------- row index
     def _routes(self, layer_idx: int, total_qlen: int, num_experts: int):
         """This GPU's routes grouped by expert: [(e, token_idx, slot_idx)]."""
-        plan_dev = self.plan(layer_idx, num_experts).to(self.device, dtype=torch.int64)
         ids = HubIO.read_rows(self.route_ids(), 0, total_qlen, self.device)
+        return self._group_routes(layer_idx, num_experts, ids, lambda owner: owner == self.rank), ids
+
+    def _group_routes(self, layer_idx: int, num_experts: int, ids: torch.Tensor, wanted):
+        """Routes in ``ids`` whose expert's owner is ``wanted``, by expert, token indices ascending."""
+        plan_dev = self.plan(layer_idx, num_experts).to(self.device, dtype=torch.int64)
         k = ids.shape[1]
-        flat = ids.view(-1)
+        flat = ids.reshape(-1)
         valid = (flat >= 0) & (flat < num_experts)
-        owner = torch.full_like(flat, CPU)
+        owner = torch.full_like(flat, CPU, dtype=torch.int64)
         owner[valid] = plan_dev[flat[valid]]
-        sel = torch.nonzero(owner == self.rank).flatten()
+        sel = torch.nonzero(wanted(owner)).flatten()
         if sel.numel() == 0:
-            return [], ids
+            return []
         e_of = flat[sel]
         order = torch.argsort(e_of, stable=True)
         sel, e_of = sel[order], e_of[order]
@@ -216,7 +234,7 @@ class GpuOffload:
             idx = sel[start : start + c]
             out.append((e, idx // k, idx % k))
             start += c
-        return out, ids
+        return out
 
     # ------------------------------------------------------------- forward
     def forward(self, layer_idx: int, total_qlen: int, num_experts: int) -> None:
@@ -234,6 +252,19 @@ class GpuOffload:
         HubIO.write_rows(out_slab, acc.to(out_slab.dtype), 0)
         return len(routes), sum(int(r[1].numel()) for r in routes)
 
+    def forward_own_rows(self, layer_idx: int, num_experts: int, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor):
+        """Compute every GPU expert for this rank's rows only; combine_rows() adds the result.
+
+        Moves one layer of expert weights per GPU, whatever the sequence length and rank count.
+        """
+        routes = self._group_routes(layer_idx, num_experts, ids, lambda owner: owner != CPU)
+        acc = torch.zeros(x.shape, device=self.device, dtype=torch.float32)
+        for _, tok, slot, w in self._stream(layer_idx, routes):
+            y = expert_forward(x[tok], w)
+            acc.index_add_(0, tok, y.float() * weights[tok, slot].float().unsqueeze(-1))
+        self._own_out = acc
+        return len(routes), sum(int(r[1].numel()) for r in routes)
+
     # ------------------------------------------------------------ backward
     def backward(self, layer_idx: int, total_qlen: int, num_experts: int, dw_scale: float) -> None:
         """Replay + VJP for this GPU's experts; publish dx / da partials, keep dW."""
@@ -241,6 +272,8 @@ class GpuOffload:
         self._pending_dw[layer_idx] = []
         if not routes:
             return 0, 0
+        if token_window():
+            return self._backward_windows(layer_idx, total_qlen, routes, dw_scale)
         x_all = HubIO.read_rows(self.io.io("input"), 0, total_qlen, self.device)
         w_all = HubIO.read_rows(self.io.io("weights"), 0, total_qlen, self.device)
         gy_all = HubIO.read_rows(self.io.io("grad_output"), 0, total_qlen, self.device)
@@ -253,6 +286,38 @@ class GpuOffload:
             self._pending_dw[layer_idx].append((e, dw))
         HubIO.write_rows(self.partial("dx", self.rank), dx_acc.to(torch.bfloat16), 0)
         HubIO.write_rows(self.partial("da", self.rank), da_acc, 0)
+        return len(routes), sum(int(r[1].numel()) for r in routes)
+
+    def _backward_windows(self, layer_idx: int, total_qlen: int, routes, dw_scale: float):
+        """backward() with this GPU's expert weights resident and all ranks' rows read in windows."""
+        size = token_window()
+        starts = list(range(0, total_qlen, size))
+        edges = torch.tensor([*starts, total_qlen], device=self.device)
+        # Token indices ascend within an expert, so each window is one slice of its routes.
+        cuts = torch.stack([torch.searchsorted(tok, edges) for _, tok, _ in routes]).tolist()
+        experts = []
+        for e, tok, slot, w in self._stream(layer_idx, routes):
+            w = ExpertWeights(w.gate.clone(), w.up.clone(), w.down.clone())
+            experts.append((e, tok, slot, w, [torch.zeros_like(v, dtype=torch.float32) for v in (w.gate, w.up, w.down)]))
+        w_all = HubIO.read_rows(self.io.io("weights"), 0, total_qlen, self.device)
+        da_acc = torch.zeros(total_qlen, w_all.shape[1], device=self.device, dtype=torch.float32)
+        for i, start in enumerate(starts):
+            rows = min(size, total_qlen - start)
+            x = HubIO.read_rows(self.io.io("input"), start, rows, self.device)
+            gy = HubIO.read_rows(self.io.io("grad_output"), start, rows, self.device)
+            dx_acc = torch.zeros(rows, x.shape[1], device=self.device, dtype=torch.float32)
+            for (_, tok, slot, w, dw_sum), cut in zip(experts, cuts, strict=True):
+                t, j = tok[cut[i] : cut[i + 1]], slot[cut[i] : cut[i + 1]]
+                if not t.numel():
+                    continue
+                dx, da, dw = expert_backward(x[t - start], w_all[t, j], gy[t - start], w, dw_scale=dw_scale)
+                dx_acc.index_add_(0, t - start, dx.float())
+                da_acc[t, j] = da
+                for total, part in zip(dw_sum, (dw.gate, dw.up, dw.down), strict=True):
+                    total.add_(part)
+            HubIO.write_rows(self.partial("dx", self.rank), dx_acc.to(torch.bfloat16), start)
+        HubIO.write_rows(self.partial("da", self.rank), da_acc, 0)
+        self._pending_dw[layer_idx] = [(e, ExpertWeights(*(v.to(torch.bfloat16) for v in dw))) for e, *_, dw in experts]
         return len(routes), sum(int(r[1].numel()) for r in routes)
 
     def flush_dw(self, layer_idx: int) -> None:
@@ -287,6 +352,9 @@ class GpuOffload:
     # ------------------------------------------------------------- combine
     def combine_rows(self, base: torch.Tensor, kind: str, gpus: list[int], offset: int, qlen: int) -> torch.Tensor:
         """base (this rank's CPU rows, on device) + GPU partials of ``gpus`` for the same rows."""
+        if kind == "out" and self._own_out is not None:
+            own, self._own_out = self._own_out, None
+            return own.add_(base).to(base.dtype)
         if not gpus:
             return base
         acc = base.float()

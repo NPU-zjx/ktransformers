@@ -43,7 +43,7 @@ from .dist_utils import (
     _qlen_offsets,
 )
 from . import expert_timing
-from .gpu_offload import get_gpu_offload, gpu_experts_enabled, packed_hot_enabled
+from .gpu_offload import get_gpu_offload, gpu_experts_enabled, packed_hot_enabled, token_window
 from .hub_io import get_hub_io
 from .shm_hub import shm_hub_enabled
 
@@ -930,7 +930,12 @@ class KTMoELayerWrapper(nn.Module):
                     try:
                         t0 = time.perf_counter()
                         with torch.profiler.record_function("kt.sft.gpu_experts_forward"):
-                            n_e, n_rows = offload.forward(self.layer_idx, total_qlen, self.moe_config.expert_num)
+                            if token_window():
+                                n_e, n_rows = offload.forward_own_rows(
+                                    self.layer_idx, self.moe_config.expert_num, hs_flat, expert_ids, weights
+                                )
+                            else:
+                                n_e, n_rows = offload.forward(self.layer_idx, total_qlen, self.moe_config.expert_num)
                         if n_e:
                             expert_timing.record(
                                 rank,
