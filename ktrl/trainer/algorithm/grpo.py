@@ -17,6 +17,8 @@ def outcome_advantages(groups, rewards, group_size, epsilon=1e-6, *, normalize_b
     for indices in members.values():
         if len(indices) != group_size:
             raise ValueError(f"expected {group_size} answers, got {len(indices)}")
+        if len({rewards[i] for i in indices}) == 1:
+            continue  # The rounded mean of equal rewards can differ from them.
         mean = math.fsum(rewards[i] for i in indices) / group_size
         variance = math.fsum((rewards[i] - mean) ** 2 for i in indices) / (group_size - 1)
         scale = math.sqrt(variance) + epsilon if normalize_by_std else 1.0

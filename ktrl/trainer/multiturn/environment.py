@@ -22,6 +22,7 @@ class Environment(Protocol):
         """Append the assistant message and at least one reply to `messages`. Return True when the episode is over.
 
         action is None if the model did not finish its thought, so there is nothing to execute.
+        Answer a wrong action in `messages`. An exception here stops the training.
         """
 
     def reward(self) -> float:

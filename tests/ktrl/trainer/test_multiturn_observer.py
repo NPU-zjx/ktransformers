@@ -63,7 +63,7 @@ class ObserverTest(unittest.TestCase):
 
     def test_actor(self):
         def check(out, plan, expected):
-            with patch.multiple(actor_entry, load_plan=lambda path: plan, init_distributed=lambda plan: 3), \
+            with patch.multiple(actor_entry, load_plan=lambda *a, **k: plan, init_distributed=lambda plan: 3), \
                     patch.object(actor_entry, "start_actor_allocator_observer", return_value=("adapter", "sha")) as sampler, \
                     patch.object(actor_entry, "first_round", side_effect=Stop) as first_round:
                 with self.assertRaises(RuntimeError if expected == "error" else Stop):

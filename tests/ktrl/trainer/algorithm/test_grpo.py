@@ -11,6 +11,15 @@ class AdvantageTest(unittest.TestCase):
         for got, centered in zip(actual[::2], [-0.75, -0.75, -0.75, 2.25]):
             self.assertAlmostEqual(got, centered / (1.5 + 1e-6))
 
+    def test_equal_rewards_give_exactly_zero(self):
+        """The mean of three rewards of 0.1 rounds to slightly more than 0.1."""
+        for size in range(2, 9):
+            for reward in (0.1, 0.7, -0.35):
+                for normalize in (True, False):
+                    with self.subTest(size=size, reward=reward, normalize=normalize):
+                        actual = outcome_advantages(["q"] * size, [reward] * size, size, normalize_by_std=normalize)
+                        self.assertEqual(actual, [0.0] * size)
+
     def test_incomplete_group_fails(self):
         with self.assertRaises(ValueError):
             outcome_advantages(["a"] * 3, [1, 0, 1], group_size=4)

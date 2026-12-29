@@ -131,17 +131,17 @@ class EpisodeTest(unittest.TestCase):
             self.assertTrue(prompts[1].endswith("look<|im_end|>\n" + expected + "<|im_start|>assistant\n"), prompts[1])
 
     def test_step_without_a_reply_is_an_error(self):
-        _, result, _ = self.play(THOUGHT + "look<|im_end|>", replies=0)
-        self.assertEqual(result["stop_reason"], "exception")
-        self.assertIn("at least one reply", result["exception"])
+        with self.assertRaisesRegex(ValueError, "at least one reply"):
+            self.play(THOUGHT + "look<|im_end|>", replies=0)
 
     def test_failure_during_an_episode(self):
-        """The episode is kept with the reward it has by then, whichever step fails."""
+        """Whichever step fails, the episode gets no reward and its environment is closed."""
         for step in (1, 2):
-            environment, result, _ = self.play(THOUGHT + "look<|im_end|>", fail_at=step)
-            self.assertEqual((result["stop_reason"], result["exception"]), ("exception", "OSError: simulator died"))
-            self.assertEqual((result["action_turns"], result["reward"]), (step, step - 1.0))
-            self.assertTrue(environment.closed)
+            with self.subTest(step), patch.object(Environment, "reward") as reward, patch.object(Environment, "close") as close:
+                with self.assertRaisesRegex(OSError, "simulator died"):
+                    self.play(THOUGHT + "look<|im_end|>", fail_at=step)
+                reward.assert_not_called()
+                close.assert_called_once_with()
 
     def test_reward_must_be_finite(self):
         with patch.object(Environment, "reward", lambda self: float("nan")), self.assertRaisesRegex(ValueError, "reward nan"):
@@ -185,7 +185,7 @@ BROKEN = """
 
 class Broken(GuessNumber):
     def step(self, action):
-        if self.turns_left < 8 and self.target in (50, 75):
+        if self.turns_left < 8 and self.target == 75:
             raise OSError("simulator died")
         return super().step(action)
 """
@@ -256,17 +256,43 @@ class CustomEnvironmentTest(unittest.TestCase):
         _, rewards = self.round(self.plan(kwargs=dict(turns=1)), self.bisect)
         self.assertEqual([r["reward"] for r in rewards], [1.0, 0.0] * 2)
 
-    def test_round_in_which_every_episode_fails(self):
-        source = (EXAMPLES / "guess_number.py").read_text() + BROKEN
-        (self.out / "env.py").write_text(source)
+    def test_one_failed_episode_stops_the_round(self):
+        """Question 75 needs two turns, and both answers are right. A failure in the second turn must not make one of them wrong."""
+        (self.out / "env.py").write_text((EXAMPLES / "guess_number.py").read_text(encoding="utf-8") + BROKEN, encoding="utf-8")
+        call, corrupted = Service.call, []
+
+        def wrong_token(service, path, payload, timeout):
+            result = call(service, path, payload, timeout)
+            if service.prompts[-1].count("<|im_start|>assistant") == 2 and not corrupted:
+                corrupted.append(True)
+                result["meta_info"]["output_token_logprobs"][3][1] += 1
+            return result
         broken = self.plan(path=str(self.out / "env.py"), name="Broken")
-        with self.assertRaisesRegex(RuntimeError, "Every episode failed.*simulator died"):
-            self.round(broken, lambda prompt: THOUGHT + "1<|im_end|>")
-        self.assertTrue(list((self.out / "rollout").glob("*-summary.json")))
-        self.assertFalse((self.out / "batch").exists())
-        (self.out / "env.py").write_text(source.replace("(50, 75)", "(50,)"))
-        audit, _ = self.round(self.plan(path=str(self.out / "env.py"), name="Broken"), lambda prompt: THOUGHT + "1<|im_end|>")
-        self.assertEqual(audit["stop_reason_histogram"], {"exception": 2, "env_done": 2})
+        for plan, service, cause in ((broken, call, "OSError: simulator died"),
+                                     (self.plan(), wrong_token, "ValueError: Malformed token logprob at position 3")):
+            with self.subTest(cause), patch.object(Service, "call", service):
+                with self.assertRaisesRegex(RuntimeError, f"Episode m4-w[01]-q01 failed.*{cause}"):
+                    self.round(plan, self.bisect)
+                self.assertFalse((self.out / "batch").exists())
+        self.assertTrue(corrupted)
+
+    def test_failed_round_does_not_wait_for_running_requests(self):
+        running, release, finished = threading.Event(), threading.Event(), []
+
+        def answer(prompt):
+            if "Guess 50." in prompt:
+                running.set()
+                release.wait(20)
+                finished.append(True)
+                return self.bisect(prompt)
+            running.wait(20)
+            raise ConnectionResetError("service died")
+        try:
+            with self.assertRaisesRegex(RuntimeError, "ConnectionResetError: service died"):
+                self.round(self.plan(), answer)
+            self.assertEqual(finished, [])
+        finally:
+            release.set()
 
     def test_file_changed_during_the_run(self):
         file = self.out / "env.py"

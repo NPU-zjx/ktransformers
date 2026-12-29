@@ -158,7 +158,6 @@ class MultiturnAgent:
         session = uuid4().hex
         turns: list[dict[str, Any]] = []
         reason = "token_limit"
-        exception_text: str | None = None
 
         try:
             info = dict(getattr(ep, "info", {}))
@@ -177,89 +176,83 @@ class MultiturnAgent:
             limit = int(ep.max_action_tokens)
             versions: dict[str, int] = {}
 
-            try:
-                turn_idx = 0
-                while len(mask) < cap:
-                    budget = min(limit, cap - len(mask))
-                    gen_ids, gen_logp, dt_llm = await self._generate_turn(
-                        session=session,
-                        turn_index=turn_idx,
-                        prompt_ids=ids,
-                        max_new_tokens=budget,
+            turn_idx = 0
+            while len(mask) < cap:
+                budget = min(limit, cap - len(mask))
+                gen_ids, gen_logp, dt_llm = await self._generate_turn(
+                    session=session,
+                    turn_index=turn_idx,
+                    prompt_ids=ids,
+                    max_new_tokens=budget,
+                )
+                llm_s += dt_llm
+                turn_idx += 1
+
+                merged, mask, logp = await asyncio.to_thread(
+                    ct_merge_assistant_token,
+                    self.ct_builder,
+                    ids,
+                    gen_ids,
+                    mask,
+                    logp,
+                    assistant_logprobs=gen_logp,
+                )
+                if list(merged.token_ids) != list(ids) + list(gen_ids):
+                    raise ValueError("Generated IDs changed during assistant append")
+                ids = merged.token_ids
+
+                versions["min_global_steps"] = min(versions.get("min_global_steps", policy_step), policy_step)
+                versions["max_global_steps"] = max(versions.get("max_global_steps", policy_step), policy_step)
+
+                generated = list(gen_ids)
+                answer = self._answer_tokens(generated)
+                unclosed = answer is None
+                turns.append(
+                    dict(
+                        unclosed_think=unclosed,
+                        at_token_cap=len(generated) == budget,
+                        generated_tokens=len(generated),
+                        weight_version={
+                            "min_global_steps": policy_step,
+                            "max_global_steps": policy_step,
+                        },
                     )
-                    llm_s += dt_llm
-                    turn_idx += 1
+                )
+                known = len(ep.messages)
+                t_step0 = time.monotonic()
+                if unclosed:
+                    done = await asyncio.to_thread(ep.step, None)
+                else:
+                    suffix = [
+                        tok
+                        for tok in answer
+                        if tok not in (self.tokenizer.eos_token_id, self.tokenizer.pad_token_id)
+                    ]
+                    action = self.tokenizer.decode(suffix, skip_special_tokens=False).strip()
+                    done = await asyncio.to_thread(ep.step, action)
+                env_s += time.monotonic() - t_step0
 
-                    merged, mask, logp = await asyncio.to_thread(
-                        ct_merge_assistant_token,
-                        self.ct_builder,
-                        ids,
-                        gen_ids,
-                        mask,
-                        logp,
-                        assistant_logprobs=gen_logp,
-                    )
-                    if list(merged.token_ids) != list(ids) + list(gen_ids):
-                        raise ValueError("Generated IDs changed during assistant append")
-                    ids = merged.token_ids
+                if done:
+                    reason = getattr(ep, "stop_reason", "env_done")
+                    break
 
-                    versions["min_global_steps"] = min(versions.get("min_global_steps", policy_step), policy_step)
-                    versions["max_global_steps"] = max(versions.get("max_global_steps", policy_step), policy_step)
-
-                    generated = list(gen_ids)
-                    answer = self._answer_tokens(generated)
-                    unclosed = answer is None
-                    turns.append(
-                        dict(
-                            unclosed_think=unclosed,
-                            at_token_cap=len(generated) == budget,
-                            generated_tokens=len(generated),
-                            weight_version={
-                                "min_global_steps": policy_step,
-                                "max_global_steps": policy_step,
-                            },
-                        )
-                    )
-                    known = len(ep.messages)
-                    t_step0 = time.monotonic()
-                    if unclosed:
-                        done = await asyncio.to_thread(ep.step, None)
-                    else:
-                        suffix = [
-                            tok
-                            for tok in answer
-                            if tok not in (self.tokenizer.eos_token_id, self.tokenizer.pad_token_id)
-                        ]
-                        action = self.tokenizer.decode(suffix, skip_special_tokens=False).strip()
-                        done = await asyncio.to_thread(ep.step, action)
-                    env_s += time.monotonic() - t_step0
-
-                    if done:
-                        reason = getattr(ep, "stop_reason", "env_done")
-                        break
-
-                    if len(ep.messages) < known + 2 or ep.messages[known]["role"] != "assistant":
-                        raise ValueError("step() must append the assistant message and at least one reply to messages")
-                    merged, next_mask, next_logp = await asyncio.to_thread(
-                        ct_merge_context_msg,
-                        self.ct_builder,
-                        ep.messages[: known + 1],
-                        ep.messages,
-                        ids,
-                        mask,
-                        logp,
-                        tools=ep.tools,
-                    )
-                    if len(next_mask) >= cap:
-                        break
-                    if list(merged.token_ids[: len(ids)]) != list(ids):
-                        raise ValueError("Environment append changed prior generated IDs")
-                    ids, mask, logp = merged.token_ids, next_mask, next_logp
-            except Exception as exc:
-                reason = "exception"
-                exception_text = f"{type(exc).__name__}: {exc}"
-                if not turns:
-                    raise
+                if len(ep.messages) < known + 2 or ep.messages[known]["role"] != "assistant":
+                    raise ValueError("step() must append the assistant message and at least one reply to messages")
+                merged, next_mask, next_logp = await asyncio.to_thread(
+                    ct_merge_context_msg,
+                    self.ct_builder,
+                    ep.messages[: known + 1],
+                    ep.messages,
+                    ids,
+                    mask,
+                    logp,
+                    tools=ep.tools,
+                )
+                if len(next_mask) >= cap:
+                    break
+                if list(merged.token_ids[: len(ids)]) != list(ids):
+                    raise ValueError("Environment append changed prior generated IDs")
+                ids, mask, logp = merged.token_ids, next_mask, next_logp
 
             t_fin0 = time.monotonic()
             score = float(await asyncio.to_thread(ep.reward))
@@ -288,8 +281,6 @@ class MultiturnAgent:
                     stop=reason,
                     reward=score,
                 )
-                if exception_text is not None:
-                    trace["exception"] = exception_text
                 (trace_path / f"{session}.json").write_text(json.dumps(trace), encoding="utf-8")
 
             return dict(
@@ -314,7 +305,6 @@ class MultiturnAgent:
                 session=session,
                 turns=turns,
                 info=info,
-                exception=exception_text,
             )
         finally:
             await asyncio.to_thread(ep.close)
@@ -356,25 +346,32 @@ def run_multiturn_rollout_and_score(
             enable_thinking=bool(rollout_cfg.get("enable_thinking", True)),
             trace_dir=mt.get("trace_dir"),
         )
-        coros = []
-        for wave in range(answers):
-            for index, q in enumerate(questions):
-                uid = f"m4-w{wave}-q{index:02d}"
-                coros.append(
-                    agent.run_episode(
-                        uid=uid,
-                        group=q["group"],
-                        raw_prompt=q["raw_prompt"],
-                        extra_info=q["extra_info"],
-                        policy_version=policy_version,
-                    )
+
+        async def play(uid, question):
+            try:
+                return await agent.run_episode(
+                    uid=uid,
+                    group=question["group"],
+                    raw_prompt=question["raw_prompt"],
+                    extra_info=question["extra_info"],
+                    policy_version=policy_version,
                 )
-        return await asyncio.gather(*coros)
+            except Exception as exc:
+                # Scoring what was played so far would also change the advantages of the question's other answers.
+                raise RuntimeError(f"Episode {uid} failed, so this batch cannot be trained: {type(exc).__name__}: {exc}") from exc
+
+        return await asyncio.gather(
+            *(play(f"m4-w{wave}-q{index:02d}", q) for wave in range(answers) for index, q in enumerate(questions))
+        )
 
     t_rollout0 = time.monotonic()
     # Requests wait in threads of their own: asyncio's default pool has at most 32, which the environments use.
-    with ThreadPoolExecutor(max_workers=int(mt["client_semaphore_cap"]), thread_name_prefix="ktrl-generate") as request_threads:
+    request_threads = ThreadPoolExecutor(max_workers=int(mt["client_semaphore_cap"]), thread_name_prefix="ktrl-generate")
+    try:
         episodes = asyncio.run(_driver(request_threads))
+    finally:
+        # Requests still run only after a failure. They end when the controller stops the service.
+        request_threads.shutdown(wait=False, cancel_futures=True)
     rollout_wall_s = time.monotonic() - t_rollout0
 
     # Save per-episode rollout summary artifacts.
@@ -383,8 +380,6 @@ def run_multiturn_rollout_and_score(
             rollout_dir / f"{ep['uid']}-summary.json",
             {k: v for k, v in ep.items() if k not in ("prompt", "response", "response_mask", "rollout_logprobs", "info")},
         )
-    if all(ep["stop_reason"] == "exception" for ep in episodes):
-        raise RuntimeError(f"Every episode failed. The first one stopped with {episodes[0]['exception']}")
 
     t_adv0 = time.time_ns()
     normalize = plan["algorithm_params"]["norm_adv_by_std_in_grpo"]
