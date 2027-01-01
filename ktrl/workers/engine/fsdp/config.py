@@ -78,6 +78,7 @@ def plan_actor(config, placement):
         "retire_actor_bf16_compute_copy", "bf16_restore_threads", "publication",
         "update_optimization", "precision", "activation_recompute",
         "kt_full_weight_storage", "hot_experts_per_layer", "hot_expert_control", "hot_expert_token_window",
+        "hot_expert_backward_overlap",
         "gradient_parking",
     ))
     strategy = require(config.get("strategy", "fsdp2"), f"{label}.strategy", ("fsdp2",))
@@ -143,6 +144,9 @@ def plan_actor(config, placement):
     token_window = integer(config.get("hot_expert_token_window", 0), f"{label}.hot_expert_token_window", 0)
     if token_window and not hot:
         raise ValueError("hot_expert_token_window requires hot_experts_per_layer")
+    overlap = _boolean(config.get("hot_expert_backward_overlap", False), f"{label}.hot_expert_backward_overlap")
+    if overlap and not token_window:
+        raise ValueError("hot_expert_backward_overlap requires a positive hot_expert_token_window")
     if hot or control:
         if full_weight_storage != "packed" or not (gpu_recompute and cpu_recompute):
             raise ValueError("hot_experts_per_layer requires packed storage and both activation recomputes")
@@ -235,6 +239,7 @@ def plan_actor(config, placement):
         **({"hot_experts_per_layer": hot} if hot else {}),
         **({"hot_expert_control": True} if control else {}),
         **({"hot_expert_token_window": token_window} if token_window else {}),
+        **({"hot_expert_backward_overlap": True} if overlap else {}),
         "reclaim_actor_packed_pages": reclaim_packed,
         "retire_actor_bf16_compute_copy": retire_bf16,
         "bf16_restore_threads": bf16_restore_threads if bf16_restore_threads is not None else kt_num_threads,

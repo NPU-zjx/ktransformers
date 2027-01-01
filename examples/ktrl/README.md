@@ -166,6 +166,18 @@ algorithm:
 - IS 使用 π_old/μ，支持单一正上限。RS 只改变训练掩码，整批均被拒绝时停止更新。例如 `rollout_rs: token_k1` 配 `rollout_rs_threshold: 2.0` 保留比率在 [0.5, 2] 内的 token。可组合逗号分隔的规则。支持 token、seq_sum、seq_mean 的 k1/k2/k3 及 seq_max 的 k2/k3。
 - 通过 `metrics.jsonl` 的 `rollout_diff_tokens`、`token_mean_abs_actor_rollout_logp_diff` 及 `training/rollout_probs_diff_mean` 查看统计。概率差与 logp 差单位不同。
 
+## Actor 热专家反向传输重叠
+
+在已使用 [Actor 临时 GPU 热专家](../../ktrl/README.md#actor-临时-gpu-热专家) 的单机多卡配方里，可以在 `actor_rollout_ref.actor` 下设置以下字段。保留原有的 packed 存储、单线程池和双重算配置。
+
+```yaml
+hot_experts_per_layer: 128
+hot_expert_token_window: 20480
+hot_expert_backward_overlap: true
+```
+
+`hot_expert_backward_overlap` 默认关闭，开启时要求正的窗口大小，专家预算支持固定正整数或 `auto`。反向预读下一窗的输入与输出梯度，同时计算当前窗并回写上一窗的输入梯度。单窗口仍串行。双缓冲会占用额外显存，建议保持窗口不变，仅切换重叠开关做对照。开关不改变前向、专家归属、梯度合并或 rollout。请使用与此配置配套的 kt-kernel Python 源码。
+
 ## Qwen3-30B-A3B 配方
 
 - HotpotQA 配方使用输入2560、输出1024、总上下文3584，8题×4答，minibatch4题，ppo_epochs1，TP8/FSDP2八rank，GAS2。

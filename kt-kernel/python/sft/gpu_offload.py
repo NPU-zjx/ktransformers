@@ -22,6 +22,12 @@ traffic for long inputs. Forward then moves the weights of all GPU experts throu
 every GPU, which computes only its own rank's rows. Backward keeps the split by
 expert, but reads at most N of all ranks' rows at a time.
 
+``KT_GPU_EXPERTS_BACKWARD_OVERLAP=1`` (default off) overlaps the backward windows:
+the next window is uploaded and the previous dx is written back while the current
+window computes. It needs packed training and at least two windows, otherwise the
+windows run one after another. Results are the same, two buffers per window tensor
+cost extra GPU memory.
+
 Ownership is unchanged: parameters, gradients and optimizer state stay on the
 CPU; GPUs only hold transient weight slots, activations and per-layer dW.
 """
@@ -80,6 +86,7 @@ class GpuOffload:
             self.stage = PackedExpertStage(self.hub, max(1, int(capacity)))
         self.model: CostModel | None = None  # built from the first layer's geometry
         self._supply: ExpertWeightSupply | None = None
+        self._window_streams: tuple[torch.cuda.Stream, torch.cuda.Stream] | None = None
         self._pending_dw: dict[int, list[tuple[int, ExpertWeights]]] = {}
         self._prev_gpu_experts: dict[int, set[int]] = {}
         self._cpu_active: dict[int, set[int]] = {}
@@ -301,11 +308,9 @@ class GpuOffload:
             experts.append((e, tok, slot, w, [torch.zeros_like(v, dtype=torch.float32) for v in (w.gate, w.up, w.down)]))
         w_all = HubIO.read_rows(self.io.io("weights"), 0, total_qlen, self.device)
         da_acc = torch.zeros(total_qlen, w_all.shape[1], device=self.device, dtype=torch.float32)
-        for i, start in enumerate(starts):
-            rows = min(size, total_qlen - start)
-            x = HubIO.read_rows(self.io.io("input"), start, rows, self.device)
-            gy = HubIO.read_rows(self.io.io("grad_output"), start, rows, self.device)
-            dx_acc = torch.zeros(rows, x.shape[1], device=self.device, dtype=torch.float32)
+
+        def compute(i, start, x, gy):
+            dx_acc = torch.zeros(x.shape, device=self.device, dtype=torch.float32)
             for (_, tok, slot, w, dw_sum), cut in zip(experts, cuts, strict=True):
                 t, j = tok[cut[i] : cut[i + 1]], slot[cut[i] : cut[i + 1]]
                 if not t.numel():
@@ -315,10 +320,78 @@ class GpuOffload:
                 da_acc[t, j] = da
                 for total, part in zip(dw_sum, (dw.gate, dw.up, dw.down), strict=True):
                     total.add_(part)
-            HubIO.write_rows(self.partial("dx", self.rank), dx_acc.to(torch.bfloat16), start)
+            return dx_acc
+
+        if len(starts) > 1 and os.environ.get("KT_GPU_EXPERTS_BACKWARD_OVERLAP") == "1" and packed_hot_enabled():
+            self._overlap_window_io(starts, size, total_qlen, compute)
+        else:
+            for i, start in enumerate(starts):
+                rows = min(size, total_qlen - start)
+                x = HubIO.read_rows(self.io.io("input"), start, rows, self.device)
+                gy = HubIO.read_rows(self.io.io("grad_output"), start, rows, self.device)
+                dx_acc = compute(i, start, x, gy)
+                HubIO.write_rows(self.partial("dx", self.rank), dx_acc.to(torch.bfloat16), start)
+                del dx_acc
         HubIO.write_rows(self.partial("da", self.rank), da_acc, 0)
         self._pending_dw[layer_idx] = [(e, ExpertWeights(*(v.to(torch.bfloat16) for v in dw))) for e, *_, dw in experts]
         return len(routes), sum(int(r[1].numel()) for r in routes)
+
+    def _overlap_window_io(self, starts, size, total_qlen, compute):
+        """Pipeline shared-host input, VJP and dx. Host partials must be ready on return."""
+        main = torch.cuda.current_stream(self.device)
+        if self._window_streams is None:
+            self._window_streams = (torch.cuda.Stream(device=self.device), torch.cuda.Stream(device=self.device))
+        upload, download = self._window_streams
+        inputs, grads = self.io.io("input"), self.io.io("grad_output")
+        partial = self.partial("dx", self.rank)
+
+        # Allocate on the compute stream. Two slots bound live buffers even if
+        # Python enqueues the entire layer before the first DMA completes.
+        def buffers(src):
+            return torch.empty((2, size, *src.shape[1:]), dtype=src.dtype, device=self.device)
+
+        x, gy, dx = buffers(inputs), buffers(grads), buffers(partial)
+        ready = [torch.cuda.Event() for _ in range(2)]
+        consumed = [torch.cuda.Event() for _ in range(2)]
+        written = [torch.cuda.Event() for _ in range(2)]
+        upload.wait_stream(main)  # respect prior use of recycled allocation blocks
+
+        def prefetch(i):
+            slot = i % 2
+            start = starts[i]
+            rows = min(size, total_qlen - start)
+            with torch.cuda.stream(upload):
+                if i >= 2:
+                    upload.wait_event(consumed[slot])
+                x[slot, :rows].copy_(inputs[start : start + rows], non_blocking=True)
+                gy[slot, :rows].copy_(grads[start : start + rows], non_blocking=True)
+                ready[slot].record(upload)
+
+        try:
+            prefetch(0)
+            for i, start in enumerate(starts):
+                slot = i % 2
+                rows = min(size, total_qlen - start)
+                if i + 1 < len(starts):
+                    prefetch(i + 1)
+                main.wait_event(ready[slot])
+                acc = compute(i, start, x[slot, :rows], gy[slot, :rows])
+                consumed[slot].record(main)
+                if i >= 2:
+                    main.wait_event(written[slot])
+                dx[slot, :rows].copy_(acc)
+                del acc
+                download.wait_stream(main)
+                with torch.cuda.stream(download):
+                    partial[start : start + rows].copy_(dx[slot, :rows], non_blocking=True)
+                    written[slot].record(download)
+        finally:
+            # Also drain queued copies on exceptions before the hub can signal
+            # peers, recycle host storage, or release the device buffers.
+            try:
+                upload.synchronize()
+            finally:
+                download.synchronize()
 
     def flush_dw(self, layer_idx: int) -> None:
         """Copy pending dW into the authoritative CPU gradients (after CPU backward)."""

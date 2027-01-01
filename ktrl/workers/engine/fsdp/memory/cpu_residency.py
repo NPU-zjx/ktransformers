@@ -1,4 +1,5 @@
 """Owned CPU gradient, packed-weight, and BF16 compute residency at drained GRPO round boundaries."""
+import gc
 import time
 import torch
 import torch.distributed as dist
@@ -230,6 +231,8 @@ def transition_packed_pool(model, optimizer, *, resume, expect_mode=None, thread
 
     torch.cuda.synchronize()
     dist.barrier()
+    if wrappers and not resume:
+        gc.collect()  # Once for all layers. Each layer then checks that nothing else holds its pool.
     previous_threads = torch.get_num_threads()
     applied_threads = previous_threads
     layer_summaries = []

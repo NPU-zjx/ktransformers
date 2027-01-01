@@ -19,6 +19,7 @@ def configure_hot_experts(actor):
     expected = {
         "KT_SHM_HUB": "1", "KT_GPU_EXPERTS": "1", "KT_PACKED_GPU_EXPERTS": "1",
         "KT_GPU_EXPERTS_TOKEN_WINDOW": str(actor.get("hot_expert_token_window", 0)),
+        "KT_GPU_EXPERTS_BACKWARD_OVERLAP": "1" if actor.get("hot_expert_backward_overlap") else "0",
     }
     # Keep TOPK unset for the upstream cost model. Capacity only sizes the
     # single shared layer of staging buffers, it never forces a GPU route.
@@ -36,4 +37,6 @@ def configure_hot_experts(actor):
     os.environ.update(expected)
     if not packed_hot_enabled():
         raise RuntimeError("Packed expert staging unavailable")
+    if actor.get("hot_expert_backward_overlap"):
+        print(f"[KTRL] hot expert backward overlap enabled, window={actor['hot_expert_token_window']}", flush=True)
     print(f"[KTRL] packed hot experts per layer={hot}, CPU ownership, dual recompute", flush=True)

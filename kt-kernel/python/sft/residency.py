@@ -6,6 +6,7 @@ keeps their identities across retirement, including when the AMX pool moves.
 """
 from __future__ import annotations
 
+import sys
 from typing import List, Optional
 
 import torch
@@ -587,7 +588,9 @@ class AMXPoolResidency:
                 raise RuntimeError(f"Layer {self.layer_idx} {buf_name}: failed to release packed pool view cleanly")
             post_bytes += new_nbytes
 
-        gc.collect()
+        # A full collection walks every Python object of the process, once per layer. Only a reference cycle needs it.
+        if sys.getrefcount(self.moe) != 2:
+            gc.collect()
         if sys.getrefcount(self.moe) != 2:
             raise RuntimeError(
                 f"Layer {self.layer_idx}: external native owner reference prevents packed pool retirement "
